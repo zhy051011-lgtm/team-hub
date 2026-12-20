@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TeamHub · 团队云端思想与协作台</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div id="login-view" class="login-shell hidden">
+    <div class="login-card">
+      <div class="brand-mark">
+        <div class="brand-icon">T</div>
+        <div>
+          <h1>TeamHub 云端版</h1>
+          <p>24小时在线 · 团队内部思想沉淀与交付工作台</p>
+        </div>
+      </div>
+
+      <form id="login-form" class="form-stack">
+        <div class="field">
+          <label for="login-username">账号</label>
+          <input id="login-username" type="text" placeholder="请输入登录账号" autocomplete="username" required />
+        </div>
+        <div class="field">
+          <label for="login-password">密码</label>
+          <input id="login-password" type="password" placeholder="请输入密码" autocomplete="current-password" required />
+        </div>
+        <div id="login-error" class="error-banner hidden"></div>
+        <button type="submit" class="btn btn-primary btn-full">进入云端工作台</button>
+      </form>
+
+      <div class="demo-accounts">
+        <div class="demo-title">首次上线默认体验账号（登录后请修改管理员密码并添加团队成员）</div>
+        <div class="demo-chips">
+          <button type="button" class="chip-btn" data-user="admin" data-pass="admin123">👑 创建者 (admin)</button>
+          <button type="button" class="chip-btn" data-user="lin" data-pass="123456">🎨 成员·林小川 (lin)</button>
+          <button type="button" class="chip-btn" data-user="chen" data-pass="123456">📝 成员·陈思远 (chen)</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="app-view" class="app-shell hidden">
+    <aside class="sidebar">
+      <div class="sidebar-header">
+        <div class="brand-mini">
+          <span class="brand-dot">T</span>
+          <span class="brand-name">TeamHub</span>
+        </div>
+        <button id="theme-toggle" class="icon-btn" title="切换深浅色模式">◐</button>
+      </div>
+
+      <nav class="nav-list">
+        <button class="nav-item active" data-tab="ideas">
+          <span class="nav-icon">💡</span>
+          <span>想法广场</span>
+          <span id="nav-unread-badge" class="badge-pill hidden">0</span>
+        </button>
+        <button class="nav-item" data-tab="folders">
+          <span class="nav-icon">📁</span>
+          <span>干活空间</span>
+          <span id="nav-folder-badge" class="badge-pill subtle hidden">0</span>
+        </button>
+        <button class="nav-item" data-tab="team">
+          <span class="nav-icon">👥</span>
+          <span>团队与权限</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="me-card">
+          <div id="me-avatar" class="avatar">我</div>
+          <div class="me-meta">
+            <div id="me-name" class="me-name">-</div>
+            <div id="me-role" class="me-role">-</div>
+          </div>
+        </div>
+        <div class="me-actions">
+          <button id="btn-change-pwd" class="btn btn-ghost btn-sm">改密码</button>
+          <button id="btn-logout" class="btn btn-ghost btn-sm">退出</button>
+        </div>
+      </div>
+    </aside>
+
+    <main class="main-content">
+      <section id="tab-ideas" class="tab-panel">
+        <header class="page-header">
+          <div>
+            <h2>想法广场</h2>
+            <p class="subtitle">沉淀每个人的思考，透明追踪已读未读与各方观点</p>
+          </div>
+          <button id="btn-new-idea" class="btn btn-primary">+ 发布新想法</button>
+        </header>
+
+        <div class="filter-bar">
+          <div class="segmented" id="idea-filters">
+            <button class="seg-btn active" data-filter="all">全部想法</button>
+            <button class="seg-btn" data-filter="unread">我未读</button>
+            <button class="seg-btn" data-filter="discussing">讨论中</button>
+            <button class="seg-btn" data-filter="approved">已立项</button>
+          </div>
+          <input id="idea-search" type="search" class="search-input" placeholder="搜索想法标题、内容或标签..." />
+        </div>
+
+        <div id="ideas-list" class="card-grid"></div>
+      </section>
+
+      <section id="tab-folders" class="tab-panel hidden">
+        <header class="page-header">
+          <div>
+            <h2>干活空间</h2>
+            <p class="subtitle">云端专属任务文件夹，负责人随时上传成果，管理员随时验收归档</p>
+          </div>
+          <button id="btn-new-folder" class="btn btn-primary hidden">+ 新建干活文件夹</button>
+        </header>
+
+        <div class="filter-bar">
+          <div class="segmented" id="folder-filters">
+            <button class="seg-btn active" data-filter="all">全部文件夹</button>
+            <button class="seg-btn" data-filter="mine">分配给我的</button>
+            <button class="seg-btn" data-filter="submitted">待验收</button>
+            <button class="seg-btn" data-filter="approved">已通过</button>
+          </div>
+        </div>
+
+        <div id="folders-list" class="folder-grid"></div>
+      </section>
+
+      <section id="tab-team" class="tab-panel hidden">
+        <header class="page-header">
+          <div>
+            <h2>团队与权限</h2>
+            <p class="subtitle">管理内部成员账号、角色权限与云端访问网址</p>
+          </div>
+          <button id="btn-new-user" class="btn btn-primary hidden">+ 添加团队成员</button>
+        </header>
+
+        <div id="lan-info-card" class="info-banner"></div>
+        <div id="team-list" class="team-grid"></div>
+      </section>
+    </main>
+  </div>
+
+  <div id="drawer-backdrop" class="drawer-backdrop hidden">
+    <div id="drawer-panel" class="drawer-panel">
+      <div class="drawer-header">
+        <div id="drawer-title" class="drawer-title">详情</div>
+        <button id="drawer-close" class="icon-btn" aria-label="关闭">✕</button>
+      </div>
+      <div id="drawer-body" class="drawer-body"></div>
+    </div>
+  </div>
+
+  <div id="modal-backdrop" class="modal-backdrop hidden">
+    <div id="modal-card" class="modal-card">
+      <div class="modal-header">
+        <h3 id="modal-title">标题</h3>
+        <button id="modal-close" class="icon-btn" aria-label="关闭">✕</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-container"></div>
+
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <script src="./config.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>
