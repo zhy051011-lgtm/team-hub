@@ -8,12 +8,65 @@
     return;
   }
 
-  const sb = window.supabase.createClient(
-    window.TEAMHUB_CONFIG.SUPABASE_URL,
-    window.TEAMHUB_CONFIG.SUPABASE_ANON_KEY
-  );
+  const SUPABASE_URL = window.TEAMHUB_CONFIG.SUPABASE_URL.replace(/\/+$/, '');
+  const SUPABASE_KEY = window.TEAMHUB_CONFIG.SUPABASE_ANON_KEY.trim();
+  const IS_JWT_KEY = SUPABASE_KEY.split('.').length === 3;
   const BUCKET = 'deliverables';
   const TOKEN_KEY = 'teamhub_static_token';
+
+  function authHeaders(extra = {}) {
+    const h = { apikey: SUPABASE_KEY, ...extra };
+    if (IS_JWT_KEY) h.Authorization = `Bearer ${SUPABASE_KEY}`;
+    return h;
+  }
+
+  function encodeStoragePath(p) {
+    return String(p).split('/').map(seg => encodeURIComponent(seg)).join('/');
+  }
+
+  async function storageUpload(storagePath, fileObj) {
+    const res = await fetch(`${SUPABASE_URL}/storage/v1/object/${BUCKET}/${encodeStoragePath(storagePath)}`, {
+      method: 'POST',
+      headers: authHeaders({
+        'Content-Type': fileObj.type || 'application/octet-stream',
+        'x-upsert': 'false'
+      }),
+      body: fileObj
+    });
+    if (!res.ok) {
+      let msg = `云端上传失败 (${res.status})`;
+      try { const j = await res.json(); msg = j.message || j.error || msg; } catch {}
+      throw new Error(msg);
+    }
+  }
+
+  async function storageCreateSignedUrl(storagePath, expiresIn = 3600, downloadName = null) {
+    const res = await fetch(`${SUPABASE_URL}/storage/v1/object/sign/${BUCKET}/${encodeStoragePath(storagePath)}`, {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ expiresIn })
+    });
+    const j = await res.json().catch(() => ({}));
+    if (!res.ok || !j.signedURL) {
+      throw new Error(j.message || j.error || `获取文件链接失败 (${res.status})`);
+    }
+    let fullUrl = j.signedURL.startsWith('http')
+      ? j.signedURL
+      : `${SUPABASE_URL}/storage/v1${j.signedURL.startsWith('/') ? '' : '/'}${j.signedURL}`;
+    if (downloadName) {
+      fullUrl += (fullUrl.includes('?') ? '&' : '?') + 'download=' + encodeURIComponent(downloadName);
+    }
+    return fullUrl;
+  }
+
+  async function storageRemove(paths) {
+    if (!paths || !paths.length) return;
+    await fetch(`${SUPABASE_URL}/storage/v1/object/${BUCKET}`, {
+      method: 'DELETE',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ prefixes: paths })
+    });
+  }
 
   const state = {
     token: localStorage.getItem(TOKEN_KEY) || '',
@@ -64,8 +117,18 @@
   }
 
   async function rpc(fnName, params = {}) {
-    const { data, error } = await sb.rpc(fnName, params);
-    if (error) throw new Error(error.message || '操作失败');
+    const res = await fetch(`${SUPABASE_URL}/rest/v1/rpc/${encodeURIComponent(fnName)}`, {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(params)
+    });
+    const text = await res.text();
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+    if (!res.ok) {
+      const msg = (data && (data.message || data.error_description || data.error || data.hint)) || `操作失败 (${res.status})`;
+      throw new Error(msg);
+    }
     return data;
   }
 
@@ -427,10 +490,8 @@
 
   async function openCloudFile(storagePath, originalName, inline = false) {
     try {
-      const opts = inline ? {} : { download: originalName };
-      const { data, error } = await sb.storage.from(BUCKET).createSignedUrl(storagePath, 3600, opts);
-      if (error) throw error;
-      window.open(data.signedUrl, '_blank');
+      const signedUrl = await storageCreateSignedUrl(storagePath, 3600, inline ? null : originalName);
+      window.open(signedUrl, '_blank');
     } catch (e) {
       toast('获取文件链接失败：' + (e.message || '请稍后重试'));
     }
@@ -559,11 +620,7 @@
         const rand = Math.random().toString(36).slice(2, 10);
         const storagePath = `${folder.id}/${Date.now()}_${rand}${ext}`;
 
-        const { error: upErr } = await sb.storage.from(BUCKET).upload(storagePath, fileObj, {
-          contentType: fileObj.type || 'application/octet-stream',
-          upsert: false
-        });
-        if (upErr) throw new Error('云端上传失败：' + upErr.message);
+        await storageUpload(storagePath, fileObj);
 
         await rpc('th_add_folder_file', {
           p_token: state.token,
@@ -612,7 +669,7 @@
             p_folder_id: folder.id,
             p_file_id: btn.dataset.delFile
           });
-          await sb.storage.from(BUCKET).remove([btn.dataset.delPath]);
+          await storageRemove([btn.dataset.delPath]);
           await loadAllData();
           openFolderDetail(folder.id);
           toast('文件已删除');
@@ -643,7 +700,7 @@
       try {
         const paths = (folder.files || []).map(f => f.storagePath).filter(Boolean);
         await rpc('th_delete_folder', { p_token: state.token, p_folder_id: folder.id });
-        if (paths.length) await sb.storage.from(BUCKET).remove(paths);
+        if (paths.length) await storageRemove(paths);
         closeDrawer();
         await loadAllData();
         toast('文件夹已删除');
