@@ -1424,7 +1424,7 @@
             `第 1 关：正在读取文档内容 (${i + 1}/${targetDocs.length})...`, `正在读取：${df.originalName}`);
           try {
             const text = await readTextFileSnippet(df, 3800);
-            snippets.push(`=== 文件：${df.originalName}（${fmtBytes(df.sizeBytes)}）===\n${text}`);
+            snippets.push(`=== 文件：${df.originalName}（${fmtSize(df.sizeBytes)}）===\n${text}`);
           } catch (err) {
             warnings.push(`【文档读取提示】${df.originalName}：${err.message}`);
           }
@@ -1445,7 +1445,7 @@
           const userPayload = [
             `【任务名称】${folder.name}`,
             `【任务要求】${folder.description || '按项目规范交付'}`,
-            `【已上传全部文件列表（共 ${files.length} 个）】${files.map(f => `${f.originalName} (${fmtBytes(f.sizeBytes)})`).join('、')}`,
+            `【已上传全部文件列表（共 ${files.length} 个）】${files.map(f => `${f.originalName} (${fmtSize(f.sizeBytes)})`).join('、')}`,
             globalRuleText ? `【全局制作规范摘要】${globalRuleText.slice(0, 900)}` : '',
             snippets.length ? `【抽取文档正文预览】\n${snippets.join('\n\n')}` : '（注：本次上传文件为非纯文本格式，请结合文件名、数量与任务要求进行规范审查。）'
           ].filter(Boolean).join('\n\n');
