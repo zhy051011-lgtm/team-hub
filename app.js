@@ -910,7 +910,65 @@
     }
   }
 
+  async function callZhipuSingleImage(apiKey, model, item, spec, globalRuleText) {
+    const prompt = [
+      '你是3D动画电影《沙漏：借命》的总导演AI验收官，请严格审查这张图片。',
+      `文件名：${item.file.originalName}${item.asset ? `（对应编号 ${item.asset.code} ${item.asset.name}）` : ''}`,
+      spec ? `【专项标准】${spec.visionRule}` : '【专项标准】检查画面清晰度、无乱码水印、符合任务要求。',
+      globalRuleText ? `【全局规范摘要】${globalRuleText.slice(0, 800)}` : '',
+      '请严格只输出一个 JSON 对象，不要输出任何 Markdown 或多余文字：',
+      '{"pass":true或false,"issue":"如果pass为true填空字符串，如果pass为false用一句简明中文指出具体违规问题及修改要求"}'
+    ].filter(Boolean).join('\n');
+
+    const res = await fetch('https://open.bigmodel.cn/api/paas/v4/chat/completions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${apiKey}`
+      },
+      body: JSON.stringify({
+        model: model || 'glm-4v-flash',
+        temperature: 0.1,
+        messages: [{
+          role: 'user',
+          content: [
+            { type: 'image_url', image_url: { url: `data:image/jpeg;base64,${item.meta.base64}` } },
+            { type: 'text', text: prompt }
+          ]
+        }]
+      })
+    });
+    const j = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(j?.error?.message || `智谱 API 调用失败 (${res.status})`);
+    }
+    const rawText = j?.choices?.[0]?.message?.content || '{}';
+    const match = rawText.match(/\{[\s\S]*\}/);
+    let parsed = { pass: true, issue: '' };
+    try { parsed = JSON.parse(match ? match[0] : rawText); } catch {
+      if (/不通过|不合格|违规|打回|出现人物|水印/.test(rawText)) {
+        parsed = { pass: false, issue: rawText.slice(0, 120) };
+      }
+    }
+    return {
+      filename: item.file.originalName,
+      pass: parsed.pass !== false,
+      issue: parsed.issue || ''
+    };
+  }
+
   async function callGeminiVisionBatch(apiKey, model, batchItems, spec, globalRuleText) {
+    if (/^glm-/i.test(model || '')) {
+      const out = [];
+      const concurrency = 3;
+      for (let i = 0; i < batchItems.length; i += concurrency) {
+        const sub = batchItems.slice(i, i + concurrency);
+        const res = await Promise.all(sub.map(it => callZhipuSingleImage(apiKey, model, it, spec, globalRuleText)));
+        out.push(...res);
+      }
+      return out;
+    }
+
     const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model || 'gemini-2.5-flash')}:generateContent?key=${encodeURIComponent(apiKey)}`;
     const manifest = batchItems.map((it, idx) => `${idx + 1}. 文件名: ${it.file.originalName}${it.asset ? `（对应编号 ${it.asset.code} ${it.asset.name}）` : ''}`).join('\n');
     const prompt = [
@@ -1449,14 +1507,16 @@
         </div>
         <div class="ai-settings-grid">
           <div class="field">
-            <label>Gemini API Key（Google AI Studio 免费申请，用于看图审片）</label>
-            <input id="cfg-gemini-key" type="password" value="${esc(cfg.geminiApiKey || '')}" placeholder="粘贴 AIza... 开头的免费密钥" autocomplete="off" />
+            <label>AI 审图 API Key（推荐智谱 open.bigmodel.cn 永久免费，免绑卡国内直连）</label>
+            <input id="cfg-gemini-key" type="password" value="${esc(cfg.geminiApiKey || '')}" placeholder="粘贴智谱 API Key（或 Gemini AIza... 密钥）" autocomplete="off" />
           </div>
           <div class="field">
-            <label>Gemini 模型</label>
+            <label>AI 视觉审图模型</label>
             <select id="cfg-gemini-model">
-              <option value="gemini-2.5-flash" ${(cfg.geminiModel || 'gemini-2.5-flash') === 'gemini-2.5-flash' ? 'selected' : ''}>gemini-2.5-flash（推荐 · 免费额度高且快）</option>
-              <option value="gemini-2.5-pro" ${cfg.geminiModel === 'gemini-2.5-pro' ? 'selected' : ''}>gemini-2.5-pro（更严格 · 适合终审）</option>
+              <option value="glm-4v-flash" ${(cfg.geminiModel || 'glm-4v-flash') === 'glm-4v-flash' ? 'selected' : ''}>智谱 glm-4v-flash（推荐 · 0元永久免费 · 免绑卡国内直连）</option>
+              <option value="glm-4.6v-flash" ${cfg.geminiModel === 'glm-4.6v-flash' ? 'selected' : ''}>智谱 glm-4.6v-flash（新一代免费视觉模型 · 国内直连）</option>
+              <option value="gemini-2.5-flash" ${cfg.geminiModel === 'gemini-2.5-flash' ? 'selected' : ''}>Google gemini-2.5-flash（需海外网络/免费层）</option>
+              <option value="gemini-2.5-pro" ${cfg.geminiModel === 'gemini-2.5-pro' ? 'selected' : ''}>Google gemini-2.5-pro（需预付结算）</option>
             </select>
           </div>
           <div class="field">
