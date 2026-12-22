@@ -910,7 +910,7 @@
     }
   }
 
-  async function callZhipuSingleImage(apiKey, model, item, spec, globalRuleText) {
+  async function callOpenAICompatSingleImage(endpoint, providerName, apiKey, model, item, spec, globalRuleText) {
     const prompt = [
       '你是3D动画电影《沙漏：借命》的总导演AI验收官，请严格审查这张图片。',
       `文件名：${item.file.originalName}${item.asset ? `（对应编号 ${item.asset.code} ${item.asset.name}）` : ''}`,
@@ -920,14 +920,14 @@
       '{"pass":true或false,"issue":"如果pass为true填空字符串，如果pass为false用一句简明中文指出具体违规问题及修改要求"}'
     ].filter(Boolean).join('\n');
 
-    const res = await fetch('https://open.bigmodel.cn/api/paas/v4/chat/completions', {
+    const res = await fetch(endpoint, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'Authorization': `Bearer ${apiKey}`
       },
       body: JSON.stringify({
-        model: model || 'glm-4v-flash',
+        model,
         temperature: 0.1,
         messages: [{
           role: 'user',
@@ -940,7 +940,7 @@
     });
     const j = await res.json().catch(() => ({}));
     if (!res.ok) {
-      throw new Error(j?.error?.message || `智谱 API 调用失败 (${res.status})`);
+      throw new Error(j?.error?.message || j?.message || `${providerName} API 调用失败 (${res.status})`);
     }
     const rawText = j?.choices?.[0]?.message?.content || '{}';
     const match = rawText.match(/\{[\s\S]*\}/);
@@ -958,12 +958,18 @@
   }
 
   async function callGeminiVisionBatch(apiKey, model, batchItems, spec, globalRuleText) {
-    if (/^glm-/i.test(model || '')) {
+    const m = String(model || 'qwen3-vl-plus');
+    if (/^(glm-|qwen)/i.test(m)) {
+      const isQwen = /^qwen/i.test(m);
+      const endpoint = isQwen
+        ? 'https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions'
+        : 'https://open.bigmodel.cn/api/paas/v4/chat/completions';
+      const providerName = isQwen ? '通义千问' : '智谱';
       const out = [];
       const concurrency = 3;
       for (let i = 0; i < batchItems.length; i += concurrency) {
         const sub = batchItems.slice(i, i + concurrency);
-        const res = await Promise.all(sub.map(it => callZhipuSingleImage(apiKey, model, it, spec, globalRuleText)));
+        const res = await Promise.all(sub.map(it => callOpenAICompatSingleImage(endpoint, providerName, apiKey, m, it, spec, globalRuleText)));
         out.push(...res);
       }
       return out;
@@ -1503,19 +1509,22 @@
               不填任何 Key 也能免费用第 1 关硬指标质检（自动查缺图编号 + 16:9 比例）；填入免费 Key 后开启 Gemini 视觉审图与个人微信秒推
             </div>
           </div>
-          <span class="pill ${cfg.hasGeminiKey ? 'pill-green' : 'pill-amber'}">${cfg.hasGeminiKey ? '✓ Gemini 审图已就绪' : '仅硬指标质检'}</span>
+          <span class="pill ${cfg.hasGeminiKey ? 'pill-green' : 'pill-amber'}">${cfg.hasGeminiKey ? '✓ AI 视觉审图已就绪' : '仅硬指标质检'}</span>
         </div>
         <div class="ai-settings-grid">
           <div class="field">
-            <label>AI 审图 API Key（推荐智谱 open.bigmodel.cn 永久免费，免绑卡国内直连）</label>
-            <input id="cfg-gemini-key" type="password" value="${esc(cfg.geminiApiKey || '')}" placeholder="粘贴智谱 API Key（或 Gemini AIza... 密钥）" autocomplete="off" />
+            <label>AI 审图 API Key（填阿里云百炼 sk-xxx / 智谱 / Gemini 密钥）</label>
+            <input id="cfg-gemini-key" type="password" value="${esc(cfg.geminiApiKey || '')}" placeholder="粘贴阿里云百炼 sk-... 密钥" autocomplete="off" />
           </div>
           <div class="field">
             <label>AI 视觉审图模型</label>
             <select id="cfg-gemini-model">
-              <option value="glm-4v-flash" ${(cfg.geminiModel || 'glm-4v-flash') === 'glm-4v-flash' ? 'selected' : ''}>智谱 glm-4v-flash（推荐 · 0元永久免费 · 免绑卡国内直连）</option>
-              <option value="glm-4.6v-flash" ${cfg.geminiModel === 'glm-4.6v-flash' ? 'selected' : ''}>智谱 glm-4.6v-flash（新一代免费视觉模型 · 国内直连）</option>
-              <option value="gemini-2.5-flash" ${cfg.geminiModel === 'gemini-2.5-flash' ? 'selected' : ''}>Google gemini-2.5-flash（需海外网络/免费层）</option>
+              <option value="qwen3-vl-plus" ${(cfg.geminiModel || 'qwen3-vl-plus') === 'qwen3-vl-plus' ? 'selected' : ''}>通义千问 qwen3-vl-plus（推荐 · 阿里云百炼 · 看图精准）</option>
+              <option value="qwen-vl-max-latest" ${cfg.geminiModel === 'qwen-vl-max-latest' ? 'selected' : ''}>通义千问 qwen-vl-max-latest（旗舰 · 严苛导演级审片）</option>
+              <option value="qwen-vl-plus-latest" ${cfg.geminiModel === 'qwen-vl-plus-latest' ? 'selected' : ''}>通义千问 qwen-vl-plus-latest（高性价比 · 速度快）</option>
+              <option value="glm-4.6v-flash" ${cfg.geminiModel === 'glm-4.6v-flash' ? 'selected' : ''}>智谱 glm-4.6v-flash（0元免费 · 国内直连）</option>
+              <option value="glm-4v-flash" ${cfg.geminiModel === 'glm-4v-flash' ? 'selected' : ''}>智谱 glm-4v-flash（0元免费 · 基础版）</option>
+              <option value="gemini-2.5-flash" ${cfg.geminiModel === 'gemini-2.5-flash' ? 'selected' : ''}>Google gemini-2.5-flash（需海外网络）</option>
               <option value="gemini-2.5-pro" ${cfg.geminiModel === 'gemini-2.5-pro' ? 'selected' : ''}>Google gemini-2.5-pro（需预付结算）</option>
             </select>
           </div>
