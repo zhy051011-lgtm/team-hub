@@ -162,13 +162,13 @@
   };
 
   function initTheme() {
-    const saved = localStorage.getItem('teamhub_theme') || 'light';
+    const saved = localStorage.getItem('teamhub_theme_v2') || 'dark';
     document.documentElement.setAttribute('data-theme', saved);
     $('#theme-toggle').addEventListener('click', () => {
       const cur = document.documentElement.getAttribute('data-theme');
       const next = cur === 'dark' ? 'light' : 'dark';
       document.documentElement.setAttribute('data-theme', next);
-      localStorage.setItem('teamhub_theme', next);
+      localStorage.setItem('teamhub_theme_v2', next);
     });
   }
 
@@ -619,9 +619,13 @@
                     <strong>${esc(c.author?.name || '未知')}</strong>
                     <span class="pill ${sm.cls}">${sm.label}</span>
                   </div>
-                  <span style="color:var(--text-secondary);">${fmtDate(c.createdAt)}</span>
+                  <div class="review-card-right">
+                    <span>${fmtDate(c.createdAt)}</span>
+                    ${(isOwner || c.author?.id === state.user.id || c.authorId === state.user.id)
+                      ? `<button type="button" class="btn-del-tiny" data-del-comment="${esc(c.id)}">删除</button>` : ''}
+                  </div>
                 </div>
-                <div class="comment-body">${esc(c.content)}</div>
+                <div class="comment-body" style="white-space:pre-wrap;">${esc(c.content)}</div>
               </div>
             `;
           }).join('') : '<div style="font-size:13px;color:var(--text-secondary);">还没有人发表观点，来写第一条吧。</div>'}
@@ -654,6 +658,23 @@
         openIdeaDetail(idea.id);
         toast('观点已发布');
       } catch (e) { toast(e.message); }
+    });
+
+    $$('[data-del-comment]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        if (!confirm('确定删除这条回复吗？')) return;
+        try {
+          await rpc('th_delete_idea_comment', {
+            p_token: state.token,
+            p_comment_id: btn.dataset.delComment
+          });
+          await loadAllData();
+          openIdeaDetail(idea.id);
+          toast('回复已删除');
+        } catch (e) {
+          toast('删除失败（请先运行 supabase-upgrade-delete-replies.sql）：' + e.message);
+        }
+      });
     });
 
     $('#btn-idea-pin')?.addEventListener('click', async () => {
@@ -692,8 +713,142 @@
     });
   }
 
+  function parseAiRouting(cfg) {
+    const def = {
+      visionModel: 'qwen3-vl-plus',
+      visionKey: (cfg && cfg.geminiApiKey) ? cfg.geminiApiKey.trim() : '',
+      textModel: 'qwen-max',
+      textKey: '',
+      secondPassEnabled: false,
+      secondPassModel: 'qwen-vl-max-latest'
+    };
+    const raw = (cfg && cfg.geminiModel) ? String(cfg.geminiModel).trim() : '';
+    if (raw.startsWith('{')) {
+      try {
+        const j = JSON.parse(raw);
+        return {
+          visionModel: j.visionModel || def.visionModel,
+          visionKey: def.visionKey,
+          textModel: j.textModel || def.textModel,
+          textKey: (j.textKey || '').trim(),
+          secondPassEnabled: Boolean(j.secondPassEnabled),
+          secondPassModel: j.secondPassModel || def.secondPassModel
+        };
+      } catch {}
+    } else if (raw) {
+      def.visionModel = raw;
+      if (/^glm-/i.test(raw)) def.textModel = 'glm-4-flash';
+      else if (/^gemini/i.test(raw)) def.textModel = 'gemini-2.5-flash';
+    }
+    return def;
+  }
+
+  function encodeAiRouting(r) {
+    return JSON.stringify({
+      v: 2,
+      visionModel: r.visionModel || 'qwen3-vl-plus',
+      textModel: r.textModel || 'qwen-max',
+      textKey: (r.textKey || '').trim(),
+      secondPassEnabled: Boolean(r.secondPassEnabled),
+      secondPassModel: r.secondPassModel || 'qwen-vl-max-latest'
+    });
+  }
+
+  function detectFolderTrack(folder) {
+    const id = String(folder.id || '').toLowerCase();
+    const name = String(folder.name || '');
+    if (id.includes('char_prop') || /02\s*人物|人物设定/.test(name)) {
+      return { type: 'visual', badge: '🎨 视觉美术 AI（人物/道具）', roleName: '视觉美术 AI 验收官' };
+    }
+    if (id.includes('_bg') || /03\s*全景|全景背景/.test(name)) {
+      return { type: 'visual', badge: '🎨 视觉美术 AI（全景空景）', roleName: '视觉美术 AI 验收官' };
+    }
+    if (id.includes('storyboard') || /06|分镜/.test(name)) {
+      return { type: 'storyboard', badge: '🎬 分镜剧本 AI（2000镜审校）', roleName: '分镜导演 AI 验收官' };
+    }
+    if (id.includes('schedule') || /排期|统筹|进度/.test(name)) {
+      return { type: 'schedule', badge: '📋 制片统筹 AI（排期审校）', roleName: '制片统筹 AI 验收官' };
+    }
+    const imgCount = (folder.files || []).filter(isImageFile).length;
+    if (imgCount > 0) return { type: 'visual', badge: '🎨 视觉美术 AI', roleName: '视觉美术 AI 验收官' };
+    return { type: 'text', badge: '🧠 综合文档 AI', roleName: '综合文档 AI 验收官' };
+  }
+
   function renderFolders() {
     const list = $('#folders-list');
+    const isOwner = state.user.role === 'owner';
+
+    // 渲染顶部「导演总控驾驶舱」
+    const oldCockpit = $('#studio-cockpit');
+    if (oldCockpit) oldCockpit.remove();
+    const oldBanner = $('#batch-scan-banner');
+    if (oldBanner) oldBanner.remove();
+
+    const total = state.folders.length;
+    const approvedCnt = state.folders.filter(f => f.status === 'approved').length;
+    const submittedList = state.folders.filter(f => f.status === 'submitted');
+    const rejectCnt = state.folders.filter(f => f.status === 'revision_needed').length;
+    const totalFiles = state.folders.reduce((s, f) => s + (f.files?.length || 0), 0);
+    const pct = total ? Math.round((approvedCnt / total) * 100) : 0;
+
+    const cockpit = document.createElement('div');
+    cockpit.id = 'studio-cockpit';
+    cockpit.className = 'studio-cockpit';
+    cockpit.innerHTML = `
+      <div class="cockpit-top">
+        <div class="cockpit-title">🎬 《沙漏：借命》导演总控驾驶舱</div>
+        <div class="meta-group">
+          ${isOwner && submittedList.length ? `<button type="button" class="btn btn-ai btn-sm" id="btn-batch-ai-scan">🚀 一键 AI 巡检全部待验收 (${submittedList.length})</button>` : ''}
+          ${isOwner && !submittedList.length ? `<span class="pill pill-green">✓ 当前无积压待验收</span>` : ''}
+        </div>
+      </div>
+      <div class="cockpit-kpis">
+        <div class="kpi-tile"><div class="kpi-num">${total}</div><div class="kpi-label">总任务模块</div></div>
+        <div class="kpi-tile"><div class="kpi-num" style="color:var(--green);">${approvedCnt}</div><div class="kpi-label">已通过放行</div></div>
+        <div class="kpi-tile"><div class="kpi-num" style="color:var(--amber);">${submittedList.length}</div><div class="kpi-label">待 AI 验收</div></div>
+        <div class="kpi-tile"><div class="kpi-num" style="color:var(--red);">${rejectCnt}</div><div class="kpi-label">打回修改中</div></div>
+        <div class="kpi-tile"><div class="kpi-num" style="color:var(--accent);">${totalFiles}</div><div class="kpi-label">云端资产总数</div></div>
+      </div>
+      <div class="cockpit-bar-wrap">
+        <span>全片阶段通关进度</span>
+        <div class="cockpit-bar"><div class="cockpit-bar-fill" style="width:${pct}%"></div></div>
+        <strong style="color:var(--text);">${pct}%</strong>
+      </div>
+    `;
+    const filterBar = $('#tab-folders .filter-bar');
+    if (filterBar) filterBar.insertAdjacentElement('beforebegin', cockpit);
+
+    $('#btn-batch-ai-scan')?.addEventListener('click', async () => {
+      const targets = state.folders.filter(f => f.status === 'submitted');
+      if (!targets.length) { toast('目前没有待验收任务'); return; }
+      const btn = $('#btn-batch-ai-scan');
+      if (btn) { btn.disabled = true; btn.textContent = '🚀 正在按工种调度 AI 巡检中...'; }
+
+      let banner = $('#batch-scan-banner');
+      if (!banner) {
+        banner = document.createElement('div');
+        banner.id = 'batch-scan-banner';
+        banner.className = 'batch-scan-banner';
+        cockpit.insertAdjacentElement('afterend', banner);
+      }
+
+      const logs = [];
+      for (let i = 0; i < targets.length; i++) {
+        const f = targets[i];
+        const tr = detectFolderTrack(f);
+        banner.innerHTML = `<strong>🤖 正在批量巡检 (${i + 1}/${targets.length})：${esc(f.name)}</strong><div style="color:var(--text-secondary);">已分派专职模型：${esc(tr.badge)}</div>${logs.length ? `<div style="white-space:pre-wrap;margin-top:4px;">${esc(logs.join('\n'))}</div>` : ''}`;
+        const outcome = await runAiAutoReview(f, { triggeredByUpload: false, silentDrawer: true });
+        logs.push(`${outcome?.passed ? '✅ 通过' : '↩️ 打回'} · ${f.name}（${tr.roleName}）`);
+      }
+      await loadAllData();
+      const b2 = document.createElement('div');
+      b2.id = 'batch-scan-banner';
+      b2.className = 'batch-scan-banner';
+      b2.innerHTML = `<strong>✅ 全部 ${targets.length} 个待验收任务已巡检完毕！</strong><div style="white-space:pre-wrap;">${esc(logs.join('\n'))}</div>`;
+      $('#studio-cockpit')?.insertAdjacentElement('afterend', b2);
+      toast(`批量巡检完成：共处理 ${targets.length} 个任务！`);
+    });
+
     const filtered = state.folders.filter(f => {
       if (state.folderFilter === 'mine' && !f.isAssignedToMe) return false;
       if (state.folderFilter === 'submitted' && f.status !== 'submitted') return false;
@@ -702,12 +857,13 @@
     });
 
     if (!filtered.length) {
-      list.innerHTML = `<div class="empty-state" style="grid-column:1/-1;">暂无干活文件夹。${state.user.role === 'owner' ? '点击右上角「新建干活文件夹」给成员分配任务吧。' : '目前还没有分配给你的任务文件夹。'}</div>`;
+      list.innerHTML = `<div class="empty-state" style="grid-column:1/-1;">暂无干活文件夹。${isOwner ? '点击右上角「新建干活文件夹」给成员分配任务吧。' : '目前还没有分配给你的任务文件夹。'}</div>`;
       return;
     }
 
     list.innerHTML = filtered.map(f => {
       const st = FOLDER_STATUS[f.status] || FOLDER_STATUS.in_progress;
+      const track = detectFolderTrack(f);
       return `
         <article class="folder-card" data-folder-id="${esc(f.id)}">
           <div class="folder-head">
@@ -716,9 +872,7 @@
           </div>
           <div class="folder-desc">${esc(f.description || '暂无任务说明')}</div>
           <div class="meta-group">
-            ${f.visibility === 'assigned_only'
-              ? '<span class="pill pill-neutral">🔒 仅负责人与管理员可见</span>'
-              : '<span class="pill pill-neutral">👀 团队只读透明</span>'}
+            <span class="ai-role-badge">${esc(track.badge)}</span>
             ${f.dueDate ? `<span class="pill pill-amber">⏰ 截止 ${esc(f.dueDate)}</span>` : ''}
           </div>
           <div class="folder-meta">
@@ -1011,9 +1165,75 @@
     return Array.isArray(parsed) ? parsed : [];
   }
 
-  async function runAiAutoReview(folder, { triggeredByUpload = false } = {}) {
-    const panel = $('#ai-review-panel');
-    const btnAi = $('#btn-ai-review');
+  function isTextDocFile(file) {
+    return /^text\//i.test(file.mimeType || '') || /json|csv|markdown/i.test(file.mimeType || '') || /\.(md|txt|csv|tsv|json|yaml|yml|srt|ass)$/i.test(file.originalName || '');
+  }
+
+  async function readTextFileSnippet(file, maxChars = 4200) {
+    const signedUrl = await storageCreateSignedUrl(file.storagePath, 1800, null);
+    const res = await fetch(signedUrl);
+    if (!res.ok) throw new Error(`读取文档失败 (${res.status})`);
+    const txt = await res.text();
+    return txt.length > maxChars ? `${txt.slice(0, maxChars)}\n...（后略，共 ${txt.length} 字）` : txt;
+  }
+
+  async function callTextAiModel(apiKey, model, systemPrompt, userPrompt) {
+    const m = String(model || 'qwen-max');
+    if (/^(glm-|qwen)/i.test(m)) {
+      const isQwen = /^qwen/i.test(m);
+      const endpoint = isQwen
+        ? 'https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions'
+        : 'https://open.bigmodel.cn/api/paas/v4/chat/completions';
+      const providerName = isQwen ? '通义千问' : '智谱';
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${apiKey}`
+        },
+        body: JSON.stringify({
+          model: m,
+          temperature: 0.15,
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: userPrompt }
+          ]
+        })
+      });
+      const j = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(j?.error?.message || j?.message || `${providerName} 文本审校 API 调用失败 (${res.status})`);
+      }
+      const rawText = j?.choices?.[0]?.message?.content || '{}';
+      const match = rawText.match(/\{[\s\S]*\}/);
+      let parsed = { pass: true, summary: rawText.slice(0, 160), issues: [], suggestions: [] };
+      try { parsed = JSON.parse(match ? match[0] : rawText); } catch {
+        if (/不通过|不合格|打回|缺失|严重问题/.test(rawText)) {
+          parsed = { pass: false, summary: rawText.slice(0, 160), issues: [rawText.slice(0, 220)], suggestions: [] };
+        }
+      }
+      return parsed;
+    }
+
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(m)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contents: [{ role: 'user', parts: [{ text: `${systemPrompt}\n\n${userPrompt}` }] }],
+        generationConfig: { temperature: 0.15, responseMimeType: 'application/json' }
+      })
+    });
+    const j = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(j?.error?.message || `Gemini 文本审校 API 调用失败 (${res.status})`);
+    const rawText = j?.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
+    const cleaned = rawText.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim();
+    return JSON.parse(cleaned);
+  }
+
+  async function runAiAutoReview(folder, { triggeredByUpload = false, silentDrawer = false } = {}) {
+    const panel = silentDrawer ? null : $('#ai-review-panel');
+    const btnAi = silentDrawer ? null : $('#btn-ai-review');
     if (btnAi) btnAi.disabled = true;
 
     const setProgress = (pct, title, logText, verdictCls = '') => {
@@ -1035,128 +1255,250 @@
     try {
       const files = folder.files || [];
       const imgFiles = files.filter(isImageFile);
+      const docFiles = files.filter(isTextDocFile);
       const spec = detectFolderSpec(folder);
+      const track = detectFolderTrack(folder);
       const cfg = state.aiSettings || {};
-      const hasGemini = Boolean(cfg.geminiApiKey && cfg.geminiApiKey.trim());
+      const routing = parseAiRouting(cfg);
+      const hasVisionKey = Boolean(routing.visionKey);
+      const activeTextKey = routing.textKey || routing.visionKey;
+      const hasTextKey = Boolean(activeTextKey);
 
       if (!files.length) {
-        setProgress(100, '文件夹为空，无法验收', '当前文件夹内没有任何已上传文件。', 'ai-verdict-fail');
+        const emptyMsg = '当前文件夹内没有任何已上传文件。';
+        setProgress(100, '文件夹为空，无法验收', emptyMsg, 'ai-verdict-fail');
         if (btnAi) btnAi.disabled = false;
-        return;
+        return { passed: false, fullReport: emptyMsg };
       }
 
-      setProgress(10, '第 1 关：正在核对文件数量与资产编号...', `共检测到 ${files.length} 个云端文件（其中图片 ${imgFiles.length} 张）。`);
-
+      const globalDoc = state.docs.find(d => /01|全局提示词/.test(d.title || ''));
+      const globalRuleText = globalDoc ? globalDoc.content : '';
       const issues = [];
       const warnings = [];
-      const matchedMap = new Map();
-      const duplicates = [];
-      const unrecognized = [];
+      let specialistModelUsed = '';
+      let aiAuditSummary = '';
+      let secondPassSummary = '';
 
-      if (spec) {
-        for (const f of imgFiles) {
-          const hit = matchAssetCode(f.originalName, spec);
-          if (!hit) {
-            unrecognized.push(f.originalName);
-          } else {
-            if (matchedMap.has(hit.code)) {
+      if (track.type === 'visual' || imgFiles.length > 0) {
+        specialistModelUsed = hasVisionKey ? routing.visionModel : '本地硬指标质检引擎';
+        setProgress(10, `第 1 关 [${track.roleName}]：正在核对文件数量与资产编号...`, `共检测到 ${files.length} 个云端文件（其中图片 ${imgFiles.length} 张）。`);
+
+        const matchedMap = new Map();
+        const duplicates = [];
+        const unrecognized = [];
+
+        if (spec) {
+          for (const f of imgFiles) {
+            const hit = matchAssetCode(f.originalName, spec);
+            if (!hit) {
+              unrecognized.push(f.originalName);
+            } else if (matchedMap.has(hit.code)) {
               duplicates.push(`${hit.code}（${f.originalName}）`);
             } else {
               matchedMap.set(hit.code, f);
             }
           }
-        }
-        const missing = spec.items.filter(it => !matchedMap.has(it.code));
-        if (missing.length) {
-          issues.push(`【缺图 ${missing.length} 项】应交 ${spec.items.length} 项，当前仅匹配到 ${matchedMap.size} 项：\n` +
-            missing.map(m => `  - 缺 ${m.code}：${m.name}`).join('\n'));
-        }
-        if (duplicates.length) {
-          warnings.push(`【重复编号 ${duplicates.length} 个】${duplicates.slice(0, 8).join('、')}`);
-        }
-        if (unrecognized.length) {
-          warnings.push(`【未识别编号的文件 ${unrecognized.length} 个】请按标准编号命名（如 BG01_xxx.png / C01_xxx.png）：${unrecognized.slice(0, 8).join('、')}${unrecognized.length > 8 ? ' 等' : ''}`);
-        }
-      }
-
-      // 逐张读取图片尺寸，并在配有 Gemini Key 时顺手压缩缩略图
-      const inspected = [];
-      const badRatio = [];
-      const lowRes = [];
-      const batchConcurrency = 6;
-      for (let i = 0; i < imgFiles.length; i += batchConcurrency) {
-        const slice = imgFiles.slice(i, i + batchConcurrency);
-        const pct = 15 + Math.round(((i + slice.length) / Math.max(1, imgFiles.length)) * (hasGemini ? 35 : 75));
-        setProgress(pct, `第 1 关：正在检测图片比例与清晰度 (${Math.min(i + slice.length, imgFiles.length)}/${imgFiles.length})...`,
-          `已检测 ${i}/${imgFiles.length} 张图片...`);
-        const results = await Promise.all(slice.map(async (f) => {
-          try {
-            const meta = await inspectImageFile(f, hasGemini);
-            const asset = spec ? matchAssetCode(f.originalName, spec) : null;
-            if (spec && meta.width > 0 && meta.height > 0) {
-              if (Math.abs(meta.ratio - spec.expectRatio) > spec.ratioTolerance) {
-                badRatio.push(`${f.originalName}（实测 ${meta.width}×${meta.height}，非 16:9）`);
-              } else if (meta.width < spec.minWidth) {
-                lowRes.push(`${f.originalName}（${meta.width}×${meta.height}，低于 ${spec.minWidth}px 清晰度建议）`);
-              }
-            }
-            return { file: f, asset, meta };
-          } catch (err) {
-            issues.push(`【图片无法读取】${f.originalName}：${err.message}`);
-            return null;
+          const missing = spec.items.filter(it => !matchedMap.has(it.code));
+          if (missing.length) {
+            issues.push(`【缺图 ${missing.length} 项】应交 ${spec.items.length} 项，当前仅匹配到 ${matchedMap.size} 项：\n` +
+              missing.map(m => `  - 缺 ${m.code}：${m.name}`).join('\n'));
           }
-        }));
-        results.filter(Boolean).forEach(r => inspected.push(r));
-      }
-
-      if (badRatio.length) {
-        issues.push(`【画面比例不符 16:9（${badRatio.length} 张）】\n` + badRatio.map(s => `  - ${s}`).join('\n'));
-      }
-      if (lowRes.length) {
-        warnings.push(`【分辨率偏低提醒（${lowRes.length} 张）】` + lowRes.slice(0, 6).join('、'));
-      }
-
-      // 第 2 关：Gemini 多模态视觉审图
-      let visionSummary = '未配置 Gemini API Key，本次仅执行了第 1 关硬指标质检（数量/编号/16:9比例/清晰度）。';
-      const visionFails = [];
-      if (hasGemini && inspected.length) {
-        const globalDoc = state.docs.find(d => /01|全局提示词/.test(d.title || ''));
-        const globalRuleText = globalDoc ? globalDoc.content : '';
-        const visionBatchSize = 6;
-        let checkedCount = 0;
-        for (let i = 0; i < inspected.length; i += visionBatchSize) {
-          const batch = inspected.slice(i, i + visionBatchSize);
-          const pct = 52 + Math.round(((i + batch.length) / inspected.length) * 38);
-          setProgress(pct, `第 2 关：Gemini AI 正在逐张看图审片 (${Math.min(i + batch.length, inspected.length)}/${inspected.length})...`,
-            `模型：${cfg.geminiModel || 'gemini-2.5-flash'}\n当前已审完 ${checkedCount}/${inspected.length} 张，已发现 ${visionFails.length} 张画面问题...`);
-          try {
-            const verdicts = await callGeminiVisionBatch(cfg.geminiApiKey.trim(), cfg.geminiModel || 'gemini-2.5-flash', batch, spec, globalRuleText);
-            checkedCount += batch.length;
-            for (const v of verdicts) {
-              if (v && v.pass === false) {
-                visionFails.push(`${v.filename || '未命名图片'}：${v.issue || '不符合画面规范'}`);
-              }
-            }
-          } catch (err) {
-            warnings.push(`【Gemini 视觉审片中断】${err.message}`);
-            break;
+          if (duplicates.length) {
+            warnings.push(`【重复编号 ${duplicates.length} 个】${duplicates.slice(0, 8).join('、')}`);
+          }
+          if (unrecognized.length) {
+            warnings.push(`【未识别编号的文件 ${unrecognized.length} 个】请按标准编号命名（如 BG01_xxx.png / C01_xxx.png）：${unrecognized.slice(0, 8).join('、')}${unrecognized.length > 8 ? ' 等' : ''}`);
           }
         }
-        if (visionFails.length) {
-          issues.push(`【Gemini 视觉审片不通过（${visionFails.length} 张）】\n` + visionFails.map(s => `  - ${s}`).join('\n'));
-          visionSummary = `Gemini 已逐张审完 ${checkedCount} 张图，发现 ${visionFails.length} 张画面不合规。`;
-        } else if (checkedCount > 0) {
-          visionSummary = `Gemini 已逐张审完 ${checkedCount} 张图，画面内容与画风全部合格！`;
+
+        const inspected = [];
+        const badRatio = [];
+        const lowRes = [];
+        const batchConcurrency = 6;
+        for (let i = 0; i < imgFiles.length; i += batchConcurrency) {
+          const slice = imgFiles.slice(i, i + batchConcurrency);
+          const pct = 15 + Math.round(((i + slice.length) / Math.max(1, imgFiles.length)) * (hasVisionKey ? 30 : 75));
+          setProgress(pct, `第 1 关：正在检测图片比例与清晰度 (${Math.min(i + slice.length, imgFiles.length)}/${imgFiles.length})...`,
+            `已检测 ${i}/${imgFiles.length} 张图片...`);
+          const results = await Promise.all(slice.map(async (f) => {
+            try {
+              const meta = await inspectImageFile(f, hasVisionKey);
+              const asset = spec ? matchAssetCode(f.originalName, spec) : null;
+              if (spec && meta.width > 0 && meta.height > 0) {
+                if (Math.abs(meta.ratio - spec.expectRatio) > spec.ratioTolerance) {
+                  badRatio.push(`${f.originalName}（实测 ${meta.width}×${meta.height}，非 16:9）`);
+                } else if (meta.width < spec.minWidth) {
+                  lowRes.push(`${f.originalName}（${meta.width}×${meta.height}，低于 ${spec.minWidth}px 清晰度建议）`);
+                }
+              }
+              return { file: f, asset, meta };
+            } catch (err) {
+              issues.push(`【图片无法读取】${f.originalName}：${err.message}`);
+              return null;
+            }
+          }));
+          results.filter(Boolean).forEach(r => inspected.push(r));
+        }
+
+        if (badRatio.length) {
+          issues.push(`【画面比例不符 16:9（${badRatio.length} 张）】\n` + badRatio.map(s => `  - ${s}`).join('\n'));
+        }
+        if (lowRes.length) {
+          warnings.push(`【分辨率偏低提醒（${lowRes.length} 张）】` + lowRes.slice(0, 6).join('、'));
+        }
+
+        aiAuditSummary = '未配置视觉 AI API Key，本次仅执行了第 1 关硬指标质检（数量/编号/16:9比例/清晰度）。';
+        const visionFails = [];
+        if (hasVisionKey && inspected.length) {
+          const visionBatchSize = 6;
+          let checkedCount = 0;
+          for (let i = 0; i < inspected.length; i += visionBatchSize) {
+            const batch = inspected.slice(i, i + visionBatchSize);
+            const pct = 48 + Math.round(((i + batch.length) / inspected.length) * 32);
+            setProgress(pct, `第 2 关 [${track.roleName}]：正在逐张看图审片 (${Math.min(i + batch.length, inspected.length)}/${inspected.length})...`,
+              `专职视觉模型：${routing.visionModel}\n当前已审完 ${checkedCount}/${inspected.length} 张，已发现 ${visionFails.length} 张画面问题...`);
+            try {
+              const verdicts = await callGeminiVisionBatch(routing.visionKey, routing.visionModel, batch, spec, globalRuleText);
+              checkedCount += batch.length;
+              for (const v of verdicts) {
+                if (v && v.pass === false) {
+                  visionFails.push(`${v.filename || '未命名图片'}：${v.issue || '不符合画面规范'}`);
+                }
+              }
+            } catch (err) {
+              warnings.push(`【视觉 AI 审片中断】${err.message}`);
+              break;
+            }
+          }
+          if (visionFails.length) {
+            issues.push(`【视觉美术 AI 审片不通过（${visionFails.length} 张）】\n` + visionFails.map(s => `  - ${s}`).join('\n'));
+            aiAuditSummary = `${routing.visionModel} 已逐张审完 ${checkedCount} 张图，发现 ${visionFails.length} 张画面不合规。`;
+          } else if (checkedCount > 0) {
+            aiAuditSummary = `${routing.visionModel} 已逐张审完 ${checkedCount} 张图，画面内容与画风全部合格！`;
+          }
+        }
+
+        // 第 3 关：双 AI 严苛二审复核（仅当初审全部通过且开启二审开关时触发）
+        if (routing.secondPassEnabled && hasVisionKey && issues.length === 0 && inspected.length > 0) {
+          setProgress(84, `第 3 关 [双 AI 二审复核官]：正在抽检终审...`, `二审复核模型：${routing.secondPassModel}\n初审已通过，正在执行第二轮严苛终审复核...`);
+          try {
+            const sample = inspected.slice(0, 6);
+            const strictSpec = spec
+              ? { ...spec, visionRule: `【双 AI 二审严苛终审模式】请以电影级院线导演的最高标准复核以下图片，重点抓穿模、人物误入空景、水印乱码、画风割裂：${spec.visionRule}` }
+              : { visionRule: '【双 AI 二审严苛终审模式】请以最高电影制作标准复核画面清晰度、风格统一性与构图合理性。' };
+            const spModel = routing.secondPassModel || 'qwen-vl-max-latest';
+            if (/vl|4v|4\.6v|gemini/i.test(spModel)) {
+              const v2 = await callGeminiVisionBatch(routing.visionKey, spModel, sample, strictSpec, globalRuleText);
+              const spFails = v2.filter(v => v && v.pass === false).map(v => `${v.filename || '图片'}：${v.issue || '二审复核未通过'}`);
+              if (spFails.length) {
+                issues.push(`【⚖️ 双 AI 二审复核驳回（${spModel}）】\n` + spFails.map(s => `  - ${s}`).join('\n'));
+                secondPassSummary = `二审模型 ${spModel} 抽检 ${sample.length} 张图，发现 ${spFails.length} 处瑕疵并驳回。`;
+              } else {
+                secondPassSummary = `二审模型 ${spModel} 抽检复核 ${sample.length} 张图全部通过，双 AI 联签放行！`;
+              }
+            } else {
+              const spRes = await callTextAiModel(activeTextKey, spModel,
+                '你是3D动画电影《沙漏：借命》的双 AI 二审复核总导演。根据初审报告与文件清单决定是否最终放行。只输出 JSON：{"pass":true/false,"summary":"一句话结论","issues":["若有驳回理由列在此"]}',
+                `任务：${folder.name}\n初审结论：${aiAuditSummary}\n文件清单：${files.map(f => f.originalName).join('、')}\n提醒项：${warnings.join('；') || '无'}`);
+              if (spRes?.pass === false) {
+                issues.push(`【⚖️ 双 AI 二审复核驳回（${spModel}）】${spRes.summary || (spRes.issues || []).join('；') || '二审未通过'}`);
+                secondPassSummary = `二审模型 ${spModel} 复核驳回：${spRes.summary || '请按清单修正'}`;
+              } else {
+                secondPassSummary = `二审模型 ${spModel} 复核通过：${spRes?.summary || '双 AI 联签放行！'}`;
+              }
+            }
+          } catch (err) {
+            warnings.push(`【二审复核跳过】${err.message}`);
+          }
+        }
+      } else {
+        // 非视觉赛道：分镜剧本 AI / 制片排期 AI / 综合文档 AI
+        specialistModelUsed = hasTextKey ? routing.textModel : '基础文件完整性检测';
+        setProgress(22, `第 1 关 [${track.roleName}]：正在读取并解析云端文档...`, `共检测到 ${files.length} 个云端文件（可直读文本文档 ${docFiles.length} 份）。`);
+
+        const snippets = [];
+        const targetDocs = docFiles.slice(0, 4);
+        for (let i = 0; i < targetDocs.length; i++) {
+          const df = targetDocs[i];
+          setProgress(28 + Math.round(((i + 1) / Math.max(1, targetDocs.length)) * 22),
+            `第 1 关：正在读取文档内容 (${i + 1}/${targetDocs.length})...`, `正在读取：${df.originalName}`);
+          try {
+            const text = await readTextFileSnippet(df, 3800);
+            snippets.push(`=== 文件：${df.originalName}（${fmtBytes(df.sizeBytes)}）===\n${text}`);
+          } catch (err) {
+            warnings.push(`【文档读取提示】${df.originalName}：${err.message}`);
+          }
+        }
+
+        if (!hasTextKey) {
+          aiAuditSummary = '未配置文本 AI API Key，本次仅核对文件已上传；配置阿里云百炼/智谱 Key 后可自动深审分镜与排期内容。';
+        } else {
+          setProgress(58, `第 2 关 [${track.roleName}]：正在深度审校内容...`,
+            `专职推理模型：${routing.textModel}\n正在对照《沙漏：借命》制作规范逐项审查...`);
+          const rolePrompts = {
+            storyboard: '你是3D动画电影《沙漏：借命》的分镜总导演 AI 验收官。严格审查上传的分镜脚本/提示词文档：1) 结构是否符合 3 秒分镜与 8 段 60 场 / 2000 镜规划方向；2) 镜头编号、景别/运镜、画面动作描述、人物与场景资产编号(C01-C12/BG01-BG39)是否清晰连贯；3) 是否存在明显乱码、大片空缺、敷衍占位或严重排版错乱。',
+            schedule: '你是3D动画电影《沙漏：借命》的制片统筹 AI 验收官。严格审查上传的排期与进度统筹文档：1) 是否明确列出各任务模块（人物道具/全景背景/3秒分镜/成片剪辑）的起止时间与里程碑节点；2) 责任人分工是否清晰无遗漏；3) 任务前后依赖与缓冲周期是否合理可执行。',
+            text: '你是3D动画电影《沙漏：借命》的综合文档 AI 验收官。请对照任务要求严格审校提交的文档内容是否完整、条理清晰、无严重错误或敷衍占位。'
+          };
+          const sysPrompt = (rolePrompts[track.type] || rolePrompts.text) +
+            '\n请严格只输出一个 JSON 对象，不要输出任何 Markdown 代码块：{"pass":true或false,"summary":"一句话总评","issues":["必须修改的硬伤，若pass为true则为空数组"],"suggestions":["可优化建议，最多3条"]}';
+          const userPayload = [
+            `【任务名称】${folder.name}`,
+            `【任务要求】${folder.description || '按项目规范交付'}`,
+            `【已上传全部文件列表（共 ${files.length} 个）】${files.map(f => `${f.originalName} (${fmtBytes(f.sizeBytes)})`).join('、')}`,
+            globalRuleText ? `【全局制作规范摘要】${globalRuleText.slice(0, 900)}` : '',
+            snippets.length ? `【抽取文档正文预览】\n${snippets.join('\n\n')}` : '（注：本次上传文件为非纯文本格式，请结合文件名、数量与任务要求进行规范审查。）'
+          ].filter(Boolean).join('\n\n');
+
+          try {
+            const verdict = await callTextAiModel(activeTextKey, routing.textModel, sysPrompt, userPayload);
+            aiAuditSummary = `${routing.textModel} 审校结论：${verdict.summary || (verdict.pass !== false ? '内容达标' : '发现需修改问题')}`;
+            if (Array.isArray(verdict.issues) && verdict.issues.length) {
+              issues.push(`【${track.roleName} 审查不通过（${routing.textModel}）】\n` + verdict.issues.map(s => `  - ${s}`).join('\n'));
+            } else if (verdict.pass === false) {
+              issues.push(`【${track.roleName} 审查不通过（${routing.textModel}）】${verdict.summary || '请按规范修订后重交'}`);
+            }
+            if (Array.isArray(verdict.suggestions) && verdict.suggestions.length) {
+              warnings.push(`【AI 优化建议】\n` + verdict.suggestions.map(s => `  - ${s}`).join('\n'));
+            }
+          } catch (err) {
+            warnings.push(`【文本 AI 审校中断】${err.message}`);
+            aiAuditSummary = `文本模型 ${routing.textModel} 调用中断：${err.message}`;
+          }
+
+          // 双 AI 二审复核（文本赛道）
+          if (routing.secondPassEnabled && issues.length === 0) {
+            const spModel = routing.secondPassModel || 'qwen-max';
+            setProgress(84, `第 3 关 [双 AI 二审复核官]：正在执行终审复核...`, `二审复核模型：${spModel}`);
+            try {
+              const spVerdict = await callTextAiModel(activeTextKey, spModel,
+                '你是3D动画电影《沙漏：借命》的双 AI 二审复核总导演。请对初审已通过的文档进行更严苛的逻辑与规范终审，专门排查漏项、前后矛盾与敷衍内容。严格只输出 JSON：{"pass":true或false,"summary":"一句话终审结论","issues":["驳回理由，若通过则为空数组"]}',
+                `【初审结论】${aiAuditSummary}\n\n${userPayload}`);
+              if (spVerdict?.pass === false || (Array.isArray(spVerdict?.issues) && spVerdict.issues.length)) {
+                const spList = Array.isArray(spVerdict.issues) && spVerdict.issues.length ? spVerdict.issues : [spVerdict.summary || '二审复核未通过'];
+                issues.push(`【⚖️ 双 AI 二审复核驳回（${spModel}）】\n` + spList.map(s => `  - ${s}`).join('\n'));
+                secondPassSummary = `二审模型 ${spModel} 复核驳回：${spVerdict.summary || '请按清单修正'}`;
+              } else {
+                secondPassSummary = `二审模型 ${spModel} 复核通过：${spVerdict?.summary || '双 AI 联签放行！'}`;
+              }
+            } catch (err) {
+              warnings.push(`【二审复核跳过】${err.message}`);
+            }
+          }
         }
       }
 
       const passed = issues.length === 0;
       const reportLines = [
-        `[🤖 AI 自动验收官 · ${passed ? '✓ 验收通过' : '↩ 打回修改'}]`,
+        `[${track.badge} · ${passed ? '✓ 验收通过' : '↩ 打回修改'}]`,
         spec ? `核查标准：${spec.label}` : `核查对象：${folder.name}`,
-        `文件统计：共 ${files.length} 个云端文件（图片 ${imgFiles.length} 张）`,
-        `视觉审片：${visionSummary}`
+        `执行模型：${specialistModelUsed}${routing.secondPassEnabled ? ` + 二审 ${routing.secondPassModel}` : ''}`,
+        `文件统计：共 ${files.length} 个云端文件（图片 ${imgFiles.length} 张 / 文档 ${docFiles.length} 份）`,
+        `初审结论：${aiAuditSummary}`
       ];
+      if (secondPassSummary) {
+        reportLines.push(`二审复核：${secondPassSummary}`);
+      }
       if (issues.length) {
         reportLines.push('', '❌ 必须修改项：', ...issues);
       }
@@ -1164,7 +1506,7 @@
         reportLines.push('', '⚠️ 优化建议：', ...warnings);
       }
       if (passed) {
-        reportLines.push('', '✅ 数量、编号、16:9 比例与规范检查全部达标，允许进入下一步！');
+        reportLines.push('', '✅ 专职 AI 审校全部达标，自动放行进入下一步！');
       }
       const fullReport = reportLines.join('\n');
 
@@ -1181,7 +1523,6 @@
           });
           appliedText = res?.notified ? '（已自动更新状态并推送个人微信）' : '（已自动更新网页状态）';
         } catch (err) {
-          // 兼容尚未运行 SQL v2 的情况：若是管理员则回退调用原有 th_review_folder
           if (state.user.role === 'owner') {
             await rpc('th_review_folder', {
               p_token: state.token,
@@ -1194,32 +1535,38 @@
             appliedText = `（自动落库提示：${err.message}）`;
           }
         }
-        await loadAllData();
-        const refreshed = state.folders.find(f => f.id === folder.id);
-        if (refreshed) renderFolderDrawer(refreshed);
+        if (!silentDrawer) {
+          await loadAllData();
+          const refreshed = state.folders.find(f => f.id === folder.id);
+          if (refreshed) renderFolderDrawer(refreshed);
+        }
       }
 
-      const finalTitle = `${passed ? '✅ AI 验收通过（允许下一步）' : '↩️ AI 已自动打回修改'}${appliedText}`;
-      setProgress(100, finalTitle, fullReport, passed ? 'ai-verdict-pass' : 'ai-verdict-fail');
+      if (!silentDrawer) {
+        const finalTitle = `${passed ? '✅ AI 验收通过（允许下一步）' : '↩️ AI 已自动打回修改'}${appliedText}`;
+        setProgress(100, finalTitle, fullReport, passed ? 'ai-verdict-pass' : 'ai-verdict-fail');
 
-      const wechatCopy = `【TeamHub AI 验收通报】\n任务：${folder.name}\n结论：${passed ? '✅ 验收通过，允许进入下一步' : '↩️ 已打回修改，请打开 TeamHub 按清单补齐/重做'}\n详情：${issues.length ? issues[0].split('\n').slice(0, 6).join('\n') : '全部达标！'}\n网址：${window.location.href.split('#')[0].split('?')[0]}`;
-      const actBox = $('#ai-review-actions');
-      if (actBox) {
-        actBox.classList.remove('hidden');
-        actBox.innerHTML = `<button type="button" class="btn btn-secondary btn-sm" id="btn-copy-ai-report">📋 复制微信群通报文案</button>`;
-        $('#btn-copy-ai-report')?.addEventListener('click', () => {
-          navigator.clipboard?.writeText(wechatCopy);
-          toast('已复制微信群通报文案，直接粘贴发群里即可');
-        });
+        const wechatCopy = `【TeamHub 多AI验收通报】\n任务：${folder.name}\n专职AI：${track.roleName}（${specialistModelUsed}）\n结论：${passed ? '✅ 验收通过，允许进入下一步' : '↩️ 已打回修改，请打开 TeamHub 按清单补齐/重做'}\n详情：${issues.length ? issues[0].split('\n').slice(0, 6).join('\n') : '全部达标！'}\n网址：${window.location.href.split('#')[0].split('?')[0]}`;
+        const actBox = $('#ai-review-actions');
+        if (actBox) {
+          actBox.classList.remove('hidden');
+          actBox.innerHTML = `<button type="button" class="btn btn-secondary btn-sm" id="btn-copy-ai-report">📋 复制微信群通报文案</button>`;
+          $('#btn-copy-ai-report')?.addEventListener('click', () => {
+            navigator.clipboard?.writeText(wechatCopy);
+            toast('已复制微信群通报文案，直接粘贴发群里即可');
+          });
+        }
+        if (!triggeredByUpload) {
+          toast(passed ? `${track.roleName}：验收通过！` : `${track.roleName}：已自动打回并写好修改清单`);
+        }
       }
-      if (!triggeredByUpload) {
-        toast(passed ? 'AI 验收通过！' : 'AI 已自动打回并写好修改清单');
-      }
+      return { passed, fullReport };
     } catch (e) {
       setProgress(100, 'AI 验收运行出错', e.message || '未知错误', 'ai-verdict-fail');
-      toast('AI 验收失败：' + (e.message || '请稍后重试'));
+      if (!silentDrawer) toast('AI 验收失败：' + (e.message || '请稍后重试'));
+      return { passed: false, fullReport: e.message || 'AI 验收运行出错' };
     } finally {
-      const b = $('#btn-ai-review');
+      const b = silentDrawer ? null : $('#btn-ai-review');
       if (b) b.disabled = false;
     }
   }
@@ -1305,39 +1652,71 @@
       <div id="ai-review-panel" class="hidden"></div>
 
       ${isOwner ? `
-        <div class="read-panel">
-          <strong>👑 总负责人验收区（支持 AI 自动审片验收，也可手动通过或打回）</strong>
-          <input id="review-comment" type="text" placeholder="写下验收意见、下一步要求，或打回修改原因..." />
-          <div class="meta-group">
+        <div class="review-panel-modern">
+          <div class="review-panel-head">
+            <strong>👑 总负责人验收区</strong>
+            <span style="font-size:12px;color:var(--text-secondary);">支持 AI 自动审片，也可手动通过或打回</span>
+          </div>
+          <textarea id="review-comment" rows="2" placeholder="写下验收意见、下一步要求，或打回修改原因..."></textarea>
+          <div class="review-action-bar">
             <button class="btn btn-ai btn-sm" id="btn-ai-review">🤖 一键 AI 自动验收</button>
-            <button class="btn btn-success btn-sm" id="btn-review-approve">✓ 验收通过（允许下一步）</button>
-            <button class="btn btn-danger btn-sm" id="btn-review-reject">↩ 打回修改</button>
+            <div class="meta-group">
+              <button class="btn btn-success btn-sm" id="btn-review-approve">✓ 验收通过（允许下一步）</button>
+              <button class="btn btn-danger btn-sm" id="btn-review-reject">↩ 打回修改</button>
+            </div>
           </div>
         </div>
       ` : ''}
 
-      ${folder.reviews?.length ? `
-        <div>
-          <h3 style="font-size:15px;margin-bottom:10px;">验收记录</h3>
-          <div class="comment-list">
-            ${folder.reviews.map(r => `
-              <div class="comment-item">
-                <div class="comment-head">
-                  <div class="meta-group">
-                    ${avatarHtml(r.reviewer, true)}
-                    <strong>${esc(r.reviewer?.name || '管理员')}</strong>
-                    <span class="pill ${r.action === 'approve' ? 'pill-green' : 'pill-red'}">
-                      ${r.action === 'approve' ? '✓ 验收通过' : '↩ 打回修改'}
-                    </span>
-                  </div>
-                  <span style="color:var(--text-secondary);">${fmtDate(r.createdAt)}</span>
+      ${(() => {
+        const reviews = folder.reviews || [];
+        if (!reviews.length) return '';
+        const renderOneReview = (r, isLatest) => {
+          const isAi = /^\[🤖/.test(r.comment || '');
+          const cls = isAi ? 'review-ai' : (r.action === 'approve' ? 'review-approve' : 'review-reject');
+          const canDelRev = isOwner || r.reviewer?.id === state.user.id || r.reviewerId === state.user.id;
+          return `
+            <div class="review-card ${cls}">
+              <div class="review-card-top">
+                <div class="meta-group">
+                  ${isAi ? '<span class="avatar avatar-sm" style="background:#4f46e5;">AI</span>' : avatarHtml(r.reviewer, true)}
+                  <strong>${isAi ? 'AI 自动验收官' : esc(r.reviewer?.name || '管理员')}</strong>
+                  <span class="pill ${r.action === 'approve' ? 'pill-green' : 'pill-red'}">
+                    ${r.action === 'approve' ? '✓ 验收通过' : '↩ 打回修改'}
+                  </span>
+                  ${isLatest ? '<span class="pill pill-blue">最新</span>' : ''}
                 </div>
-                <div class="comment-body" style="white-space:pre-wrap;">${esc(r.comment || '无附加意见')}</div>
+                <div class="review-card-right">
+                  <span>${fmtDate(r.createdAt)}</span>
+                  ${canDelRev ? `<button type="button" class="btn-del-tiny" data-del-review="${esc(r.id)}">删除</button>` : ''}
+                </div>
               </div>
-            `).join('')}
+              <div class="review-card-body">${esc(r.comment || '无附加意见')}</div>
+            </div>
+          `;
+        };
+        const latest = reviews[0];
+        const older = reviews.slice(1);
+        return `
+          <div>
+            <div class="review-section-head">
+              <h3>验收记录（${reviews.length}）</h3>
+            </div>
+            ${renderOneReview(latest, true)}
+            ${older.length ? `
+              <details class="review-history-details">
+                <summary>
+                  <span>展开更早的 ${older.length} 条历史记录</span>
+                  <span>▾</span>
+                </summary>
+                <div class="review-history-list">
+                  ${older.map(r => renderOneReview(r, false)).join('')}
+                </div>
+              </details>
+            ` : ''}
           </div>
-        </div>
-      ` : ''}
+        `;
+      })()}
     `;
 
     const doUploadBatch = async (fileList) => {
@@ -1434,7 +1813,14 @@
       });
     });
 
+    let reviewSubmitting = false;
     const submitReview = async (action) => {
+      if (reviewSubmitting) return;
+      reviewSubmitting = true;
+      const btnOk = $('#btn-review-approve');
+      const btnRej = $('#btn-review-reject');
+      if (btnOk) btnOk.disabled = true;
+      if (btnRej) btnRej.disabled = true;
       try {
         const comment = $('#review-comment')?.value.trim() || '';
         await rpc('th_review_folder', {
@@ -1446,11 +1832,33 @@
         await loadAllData();
         openFolderDetail(folder.id);
         toast(action === 'approve' ? '已验收通过' : '已打回修改');
-      } catch (e) { toast(e.message); }
+      } catch (e) {
+        toast(e.message);
+        reviewSubmitting = false;
+        if (btnOk) btnOk.disabled = false;
+        if (btnRej) btnRej.disabled = false;
+      }
     };
     $('#btn-ai-review')?.addEventListener('click', () => runAiAutoReview(folder, { triggeredByUpload: false }));
     $('#btn-review-approve')?.addEventListener('click', () => submitReview('approve'));
     $('#btn-review-reject')?.addEventListener('click', () => submitReview('reject'));
+
+    $$('[data-del-review]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        if (!confirm('确定删除这条验收记录吗？')) return;
+        try {
+          await rpc('th_delete_folder_review', {
+            p_token: state.token,
+            p_review_id: btn.dataset.delReview
+          });
+          await loadAllData();
+          openFolderDetail(folder.id);
+          toast('验收记录已删除');
+        } catch (e) {
+          toast('删除失败（请先在 Supabase 运行 supabase-upgrade-delete-replies.sql）：' + e.message);
+        }
+      });
+    });
 
     $('#btn-edit-folder')?.addEventListener('click', () => openEditFolderModal(folder));
     $('#btn-delete-folder')?.addEventListener('click', async () => {
@@ -1493,52 +1901,106 @@
     if (isOwner) {
       const cfg = state.aiSettings || {
         geminiApiKey: '',
-        geminiModel: 'gemini-2.5-flash',
+        geminiModel: 'qwen3-vl-plus',
         pushplusToken: '',
         autoReviewOnUpload: true,
         autoApplyDecision: true
       };
+      const routing = parseAiRouting(cfg);
       const aiCard = document.createElement('div');
       aiCard.id = 'ai-settings-card';
       aiCard.className = 'ai-settings-card';
       aiCard.innerHTML = `
         <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;">
           <div>
-            <strong style="font-size:15px;">🤖 AI 自动验收官与个人微信推送设置（仅管理员可见）</strong>
+            <strong style="font-size:15px;">🤖 多 AI 专职验收官矩阵与无人值守设置（仅管理员可见）</strong>
             <div style="font-size:12.5px;color:var(--text-secondary);margin-top:2px;">
-              不填任何 Key 也能免费用第 1 关硬指标质检（自动查缺图编号 + 16:9 比例）；填入免费 Key 后开启 Gemini 视觉审图与个人微信秒推
+              按工种自动分派不同 AI：人物/背景图走视觉多模态 AI，分镜/排期走深度文本推理 AI；开启「双 AI 二审」后初审通过再由终审 AI 复核，全程自动放行或打回
             </div>
           </div>
-          <span class="pill ${cfg.hasGeminiKey ? 'pill-green' : 'pill-amber'}">${cfg.hasGeminiKey ? '✓ AI 视觉审图已就绪' : '仅硬指标质检'}</span>
+          <span class="pill ${cfg.hasGeminiKey ? 'pill-green' : 'pill-amber'}">${cfg.hasGeminiKey ? '✓ 多 AI 专职矩阵已就绪' : '仅硬指标质检'}</span>
         </div>
-        <div class="ai-settings-grid">
-          <div class="field">
-            <label>AI 审图 API Key（填阿里云百炼 sk-xxx / 智谱 / Gemini 密钥）</label>
-            <input id="cfg-gemini-key" type="password" value="${esc(cfg.geminiApiKey || '')}" placeholder="粘贴阿里云百炼 sk-... 密钥" autocomplete="off" />
+
+        <div class="ai-routing-group">
+          <div class="ai-routing-head">
+            <strong>🎨 工种 1：视觉美术 AI（负责【任务1】人物道具 + 【任务2】全景背景图）</strong>
+            <span class="pill pill-purple">第1关硬指标 + 第2关看图审片</span>
           </div>
-          <div class="field">
-            <label>AI 视觉审图模型</label>
-            <select id="cfg-gemini-model">
-              <option value="qwen3-vl-plus" ${(cfg.geminiModel || 'qwen3-vl-plus') === 'qwen3-vl-plus' ? 'selected' : ''}>通义千问 qwen3-vl-plus（推荐 · 阿里云百炼 · 看图精准）</option>
-              <option value="qwen-vl-max-latest" ${cfg.geminiModel === 'qwen-vl-max-latest' ? 'selected' : ''}>通义千问 qwen-vl-max-latest（旗舰 · 严苛导演级审片）</option>
-              <option value="qwen-vl-plus-latest" ${cfg.geminiModel === 'qwen-vl-plus-latest' ? 'selected' : ''}>通义千问 qwen-vl-plus-latest（高性价比 · 速度快）</option>
-              <option value="glm-4.6v-flash" ${cfg.geminiModel === 'glm-4.6v-flash' ? 'selected' : ''}>智谱 glm-4.6v-flash（0元免费 · 国内直连）</option>
-              <option value="glm-4v-flash" ${cfg.geminiModel === 'glm-4v-flash' ? 'selected' : ''}>智谱 glm-4v-flash（0元免费 · 基础版）</option>
-              <option value="gemini-2.5-flash" ${cfg.geminiModel === 'gemini-2.5-flash' ? 'selected' : ''}>Google gemini-2.5-flash（需海外网络）</option>
-              <option value="gemini-2.5-pro" ${cfg.geminiModel === 'gemini-2.5-pro' ? 'selected' : ''}>Google gemini-2.5-pro（需预付结算）</option>
-            </select>
-          </div>
-          <div class="field">
-            <label>个人微信 PushPlus Token（pushplus.plus 微信扫码免费领）</label>
-            <input id="cfg-pushplus-token" type="password" value="${esc(cfg.pushplusToken || '')}" placeholder="粘贴 32 位 PushPlus Token" autocomplete="off" />
+          <div class="ai-settings-grid">
+            <div class="field">
+              <label>主 API Key（阿里云百炼 sk-xxx / 智谱 / Gemini，所有同平台模型自动共用）</label>
+              <input id="cfg-gemini-key" type="password" value="${esc(cfg.geminiApiKey || '')}" placeholder="粘贴阿里云百炼 sk-... 密钥" autocomplete="off" />
+            </div>
+            <div class="field">
+              <label>视觉美术审图模型</label>
+              <select id="cfg-vision-model">
+                <option value="qwen3-vl-plus" ${routing.visionModel === 'qwen3-vl-plus' ? 'selected' : ''}>通义千问 qwen3-vl-plus（推荐 · 阿里云百炼 · 看图精准）</option>
+                <option value="qwen-vl-max-latest" ${routing.visionModel === 'qwen-vl-max-latest' ? 'selected' : ''}>通义千问 qwen-vl-max-latest（旗舰 · 严苛导演级审片）</option>
+                <option value="qwen-vl-plus-latest" ${routing.visionModel === 'qwen-vl-plus-latest' ? 'selected' : ''}>通义千问 qwen-vl-plus-latest（高性价比 · 速度快）</option>
+                <option value="glm-4.6v-flash" ${routing.visionModel === 'glm-4.6v-flash' ? 'selected' : ''}>智谱 glm-4.6v-flash（0元免费 · 国内直连）</option>
+                <option value="glm-4v-flash" ${routing.visionModel === 'glm-4v-flash' ? 'selected' : ''}>智谱 glm-4v-flash（0元免费 · 基础版）</option>
+                <option value="gemini-2.5-flash" ${routing.visionModel === 'gemini-2.5-flash' ? 'selected' : ''}>Google gemini-2.5-flash（需海外网络）</option>
+                <option value="gemini-2.5-pro" ${routing.visionModel === 'gemini-2.5-pro' ? 'selected' : ''}>Google gemini-2.5-pro（需预付结算）</option>
+              </select>
+            </div>
           </div>
         </div>
+
+        <div class="ai-routing-group">
+          <div class="ai-routing-head">
+            <strong>🎬 工种 2：分镜剧本 & 制片统筹 AI（负责【任务3】3秒分镜 + 【任务4】全片排期）</strong>
+            <span class="pill pill-amber">直读 MD/TXT/CSV 文档深审</span>
+          </div>
+          <div class="ai-settings-grid">
+            <div class="field">
+              <label>文本推理审校模型</label>
+              <select id="cfg-text-model">
+                <option value="qwen-max" ${routing.textModel === 'qwen-max' ? 'selected' : ''}>通义千问 qwen-max（推荐 · 旗舰逻辑审校分镜/排期）</option>
+                <option value="qwen-plus" ${routing.textModel === 'qwen-plus' ? 'selected' : ''}>通义千问 qwen-plus（均衡高速 · 省额度）</option>
+                <option value="glm-4-flash" ${routing.textModel === 'glm-4-flash' ? 'selected' : ''}>智谱 glm-4-flash（0元免费 · 国内直连）</option>
+                <option value="gemini-2.5-flash" ${routing.textModel === 'gemini-2.5-flash' ? 'selected' : ''}>Google gemini-2.5-flash（需海外网络）</option>
+                <option value="gemini-2.5-pro" ${routing.textModel === 'gemini-2.5-pro' ? 'selected' : ''}>Google gemini-2.5-pro（旗舰深度推理）</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>独立文本 API Key（可选 · 留空默认直接复用上方主 Key）</label>
+              <input id="cfg-text-key" type="password" value="${esc(routing.textKey || '')}" placeholder="如与视觉用同一家平台，留空即可" autocomplete="off" />
+            </div>
+          </div>
+        </div>
+
+        <div class="ai-routing-group">
+          <div class="ai-routing-head">
+            <strong>⚖️ 双 AI 二审复核官（终审防漏网 · 解放你的时间）</strong>
+            <span class="pill ${routing.secondPassEnabled ? 'pill-green' : 'pill-neutral'}">${routing.secondPassEnabled ? '已开启双 AI 联签' : '单 AI 初审'}</span>
+          </div>
+          <div class="ai-settings-checks" style="margin-bottom:4px;">
+            <label><input id="cfg-second-pass-enabled" type="checkbox" ${routing.secondPassEnabled ? 'checked' : ''} /> 开启双 AI 复核：初审通过后自动交由二审模型严苛抽检，双 AI 均通过才放行，否则自动打回</label>
+          </div>
+          <div class="ai-settings-grid">
+            <div class="field">
+              <label>二审终审复核模型</label>
+              <select id="cfg-second-pass-model">
+                <option value="qwen-vl-max-latest" ${routing.secondPassModel === 'qwen-vl-max-latest' ? 'selected' : ''}>通义千问 qwen-vl-max-latest（推荐 · 旗舰视觉+文本终审）</option>
+                <option value="qwen-max" ${routing.secondPassModel === 'qwen-max' ? 'selected' : ''}>通义千问 qwen-max（旗舰逻辑终审）</option>
+                <option value="glm-4.6v-flash" ${routing.secondPassModel === 'glm-4.6v-flash' ? 'selected' : ''}>智谱 glm-4.6v-flash（0元免费终审）</option>
+                <option value="gemini-2.5-pro" ${routing.secondPassModel === 'gemini-2.5-pro' ? 'selected' : ''}>Google gemini-2.5-pro（需海外网络）</option>
+                <option value="gemini-2.5-flash" ${routing.secondPassModel === 'gemini-2.5-flash' ? 'selected' : ''}>Google gemini-2.5-flash（需海外网络）</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>个人微信 PushPlus Token（pushplus.plus 微信扫码免费领）</label>
+              <input id="cfg-pushplus-token" type="password" value="${esc(cfg.pushplusToken || '')}" placeholder="粘贴 32 位 PushPlus Token" autocomplete="off" />
+            </div>
+          </div>
+        </div>
+
         <div class="ai-settings-checks">
-          <label><input id="cfg-auto-upload" type="checkbox" ${cfg.autoReviewOnUpload !== false ? 'checked' : ''} /> 成员上传完成后自动触发 AI 验收</label>
-          <label><input id="cfg-auto-apply" type="checkbox" ${cfg.autoApplyDecision !== false ? 'checked' : ''} /> AI 审完自动点「验收通过」或「打回修改」</label>
+          <label><input id="cfg-auto-upload" type="checkbox" ${cfg.autoReviewOnUpload !== false ? 'checked' : ''} /> 成员上传完成后自动触发对应工种 AI 验收</label>
+          <label><input id="cfg-auto-apply" type="checkbox" ${cfg.autoApplyDecision !== false ? 'checked' : ''} /> AI 审完自动点「验收通过」或「打回修改」（无需我亲历亲为）</label>
         </div>
         <div class="meta-group">
-          <button type="button" class="btn btn-primary btn-sm" id="btn-save-ai-cfg">💾 保存 AI 与微信通知配置</button>
+          <button type="button" class="btn btn-primary btn-sm" id="btn-save-ai-cfg">💾 保存多 AI 路由与微信推送配置</button>
           <button type="button" class="btn btn-secondary btn-sm" id="btn-test-wechat">📱 发送测试微信通知</button>
         </div>
       `;
@@ -1546,16 +2008,23 @@
 
       $('#btn-save-ai-cfg')?.addEventListener('click', async () => {
         try {
+          const encodedRouting = encodeAiRouting({
+            visionModel: $('#cfg-vision-model').value,
+            textModel: $('#cfg-text-model').value,
+            textKey: $('#cfg-text-key').value.trim(),
+            secondPassEnabled: $('#cfg-second-pass-enabled').checked,
+            secondPassModel: $('#cfg-second-pass-model').value
+          });
           await rpc('th_save_ai_settings', {
             p_token: state.token,
             p_gemini_api_key: $('#cfg-gemini-key').value.trim(),
-            p_gemini_model: $('#cfg-gemini-model').value,
+            p_gemini_model: encodedRouting,
             p_pushplus_token: $('#cfg-pushplus-token').value.trim(),
             p_auto_review_on_upload: $('#cfg-auto-upload').checked,
             p_auto_apply_decision: $('#cfg-auto-apply').checked
           });
           await loadAllData();
-          toast('AI 自动验收与微信推送配置已保存到云端！');
+          toast('多 AI 专职验收矩阵与微信推送配置已保存到云端！');
         } catch (e) {
           toast('保存失败（请先在 Supabase 运行 supabase-upgrade-ai-review.sql）：' + e.message);
         }
