@@ -238,6 +238,24 @@ textarea { resize: vertical; min-height: 96px; }
 
 .upload-btn-row { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; }
 
+.btn-ai { background: linear-gradient(135deg, #4f46e5, #7c3aed); color: #fff; border: none; }
+.btn-ai:hover:not(:disabled) { filter: brightness(1.08); }
+.btn-ai:disabled { opacity: 0.6; cursor: not-allowed; }
+
+.ai-review-box { background: var(--surface-2); border: 1px solid var(--border-strong); border-radius: var(--radius-md); padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; }
+.ai-review-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.ai-progress-track { width: 100%; height: 7px; background: var(--border); border-radius: 999px; overflow: hidden; }
+.ai-progress-bar { height: 100%; width: 0%; background: linear-gradient(90deg, #4f46e5, #06b6d4); transition: width 0.25s ease; }
+.ai-log { font-size: 13px; line-height: 1.65; white-space: pre-wrap; word-break: break-word; color: var(--text); max-height: 320px; overflow-y: auto; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; }
+.ai-verdict-pass { border-color: #16a34a; background: rgba(22, 163, 74, 0.06); }
+.ai-verdict-fail { border-color: #dc2626; background: rgba(220, 38, 38, 0.06); }
+
+.ai-settings-card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-md); padding: 18px 20px; margin-bottom: 20px; box-shadow: var(--shadow-sm); display: flex; flex-direction: column; gap: 14px; }
+.ai-settings-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
+.ai-settings-checks { display: flex; gap: 18px; flex-wrap: wrap; font-size: 13px; }
+.ai-settings-checks label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+.ai-settings-checks input { width: auto; }
+
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; } }
 @media (max-width: 820px) {
   .app-shell { grid-template-columns: 1fr; }

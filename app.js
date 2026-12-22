@@ -81,7 +81,8 @@
     folderFilter: 'all',
     openDocId: null,
     openIdeaId: null,
-    openFolderId: null
+    openFolderId: null,
+    aiSettings: null
   };
 
   const $ = (sel) => document.querySelector(sel);
@@ -177,6 +178,11 @@
     state.docs = data.docs || [];
     state.ideas = data.ideas || [];
     state.folders = data.folders || [];
+    try {
+      state.aiSettings = await rpc('th_get_ai_settings', { p_token: state.token });
+    } catch {
+      state.aiSettings = null;
+    }
     renderBadges();
     renderActiveTab();
   }
@@ -751,6 +757,409 @@
     }
   }
 
+  const SHALOU_SPECS = {
+    char_prop: {
+      label: '【任务1】02 人物设定图 + 04 道具与特效（应交 28 项）',
+      expectRatio: 16 / 9,
+      ratioTolerance: 0.16,
+      minWidth: 1280,
+      items: [
+        { code: 'C01', name: '陆衍·人形' },
+        { code: 'C02', name: '陆衍·沙漏·标准态' },
+        { code: 'C03', name: '陆衍·沙漏·半褪初态' },
+        { code: 'C04', name: '陆衍·沙漏·半褪盐封态' },
+        { code: 'C05', name: '陆衍·沙漏·洗白新生态' },
+        { code: 'C06', name: '缺牙' },
+        { code: 'C07', name: '沈望·逆纹（完整态）' },
+        { code: 'C07B', name: '沈望·破壳态' },
+        { code: 'C08', name: '小满' },
+        { code: 'C09', name: '银背小虫群与卵囊' },
+        { code: 'C10', name: '周牧' },
+        { code: 'C11', name: '小穗（1982）' },
+        { code: 'C12', name: '幼年沙漏' },
+        { code: 'P01', name: '旧空壳与空壳残片' },
+        { code: 'P02', name: '沈望的红头绳' },
+        { code: 'P03', name: '缺牙的断牙' },
+        { code: 'P04', name: '鸣沙井心·返形水' },
+        { code: 'P05', name: '锈铁皮罐与空银壳' },
+        { code: 'P06', name: '放映机、胶片与旧幕布' },
+        { code: 'P07', name: '绿枝与红头绳' },
+        { code: 'P08', name: '盐蝗' },
+        { code: 'P09', name: '盐蝎' },
+        { code: 'P10', name: '沙蚤与蜉蝣' },
+        { code: 'V01', name: '白潮·盐潮' },
+        { code: 'V02', name: '盐雾·盐粉' },
+        { code: 'V03', name: '盐晶生长/盐壳' },
+        { code: 'V04', name: '清泉春水' },
+        { code: 'V05', name: '井心蓝金水光' }
+      ],
+      visionRule: '这是3D动画电影《沙漏：借命》的人物设定图(C01-C12/C07B)、道具小生物(P01-P10)及特效材质参考(V01-V05)。严格审查：1) 人物/道具设定图应为干净的中性浅灰底或设定展示底、主体清晰无严重肢体畸形或穿模；2) 画面中不能有无关水印、大段乱码文字或AI生成Logo；3) 画风需符合写实电影级3D微距质感，不能出现廉价二次元/Q版/现代霓虹风格。'
+    },
+    bg: {
+      label: '【任务2】03 全景背景图母图（应交 42 张）',
+      expectRatio: 16 / 9,
+      ratioTolerance: 0.16,
+      minWidth: 1280,
+      items: [
+        { code: 'BG01', name: '根结·旧壳屋檐｜晨' },
+        { code: 'BG02', name: '根结外坡·盐地｜正午' },
+        { code: 'BG03', name: '根结后坡·旧坑｜午后' },
+        { code: 'BG04', name: '根结·旧壳屋檐｜黄昏' },
+        { code: 'BG05', name: '根脊·白潮｜黄昏' },
+        { code: 'BG06', name: '背风沙脊｜夜' },
+        { code: 'BG07', name: '盐滩｜日' },
+        { code: 'BG08', name: '盐溪与盐笋｜日' },
+        { code: 'BG09', name: '兽骨腔｜傍晚' },
+        { code: 'BG10', name: '盐脊·井影｜日落前' },
+        { code: 'BG11', name: '盐雾坡｜风起' },
+        { code: 'BG12', name: '倒漏斗·入口螺旋｜暮' },
+        { code: 'BG13', name: '倒漏斗·内室｜夜' },
+        { code: 'BG14', name: '倒漏斗·杂物角｜晨' },
+        { code: 'BG15', name: '倒漏斗外·盐原裂缝｜日' },
+        { code: 'BG16', name: '盐柱林｜日' },
+        { code: 'BG17', name: '骨川入口·巨肋长廊｜日' },
+        { code: 'BG18', name: '骨川·脊椎桥｜日' },
+        { code: 'BG19', name: '骨川下·沙隙泉｜午' },
+        { code: 'BG20', name: '骨川出口·高坡｜傍晚' },
+        { code: 'BG21', name: '鸣沙井·第一层台阶｜暮' },
+        { code: 'BG22', name: '鸣沙井·井台圆石｜暮' },
+        { code: 'BG23', name: '鸣沙井·井口战斗区｜暮→夜' },
+        { code: 'BG24', name: '鸣沙井·井沿｜夜' },
+        { code: 'BG25', name: '地下白盐洞｜夜' },
+        { code: 'BG26', name: '盐洞裂隙·空壳壁｜夜' },
+        { code: 'BG27', name: '地下根室·旧蜕场｜夜' },
+        { code: 'BG28', name: '地下根室·根壁画｜夜' },
+        { code: 'BG29', name: '地下育虫室·银色摇篮｜夜' },
+        { code: 'BG30', name: '育虫室·光壁虫梯｜夜' },
+        { code: 'BG31', name: '鸣沙井·井心晶石｜夜' },
+        { code: 'BG32', name: '井心·还沙根脉｜夜' },
+        { code: 'BG33', name: '井心·春水暴雨｜夜' },
+        { code: 'BG34', name: '根结·复苏新土｜晨' },
+        { code: 'BG35', name: '根结顶·天光｜晨' },
+        { code: 'BG36', name: '根结·旧壳新芽｜日' },
+        { code: 'BG37', name: '旧壳后·两个土堆｜黄昏' },
+        { code: 'BG38', name: '根结外坡·月下新坑｜夜' },
+        { code: 'BG39', name: '沙海上空·春汛全景｜日' },
+        { code: 'BGM01', name: '人间回忆·沙漠科考营地｜白日' },
+        { code: 'BGM02', name: '一九八二·公社露天电影｜夜' },
+        { code: 'BGM03', name: '人间回忆·白热沙丘与无线电｜日' }
+      ],
+      visionRule: '这是3D动画电影《沙漏：借命》的全景背景母图(BG01-BG39正片纯空景 + BGM01-BGM03人间回忆背景板)。严格审查：1) 必须是无人物、无主角/沙漏虫出现的纯空景（如画面中出现明显人物或角色，必须判不通过）；2) 不能有文字、水印、UI边框、拼贴分格；3) 画风需符合电影级写实3D沙漠盐碱地/地下盐洞/1982胶片回忆质感，构图大气居中适合后续裁切。'
+    }
+  };
+
+  function detectFolderSpec(folder) {
+    const id = String(folder.id || '').toLowerCase();
+    const name = String(folder.name || '');
+    if (id.includes('char_prop') || /02\s*人物|人物设定/.test(name)) return SHALOU_SPECS.char_prop;
+    if (id.includes('_bg') || /03\s*全景|全景背景/.test(name)) return SHALOU_SPECS.bg;
+    return null;
+  }
+
+  function matchAssetCode(filename, spec) {
+    if (!spec) return null;
+    const base = String(filename || '').split('/').pop().toUpperCase();
+    // 优先匹配更长编号（如 C07B 优先于 C07，BGM01 优先于 BG01）
+    const sorted = [...spec.items].sort((a, b) => b.code.length - a.code.length);
+    for (const item of sorted) {
+      const m = item.code.match(/^([A-Z]+)(0?)(\d+)([A-Z]?)$/);
+      if (!m) continue;
+      const [, prefix, zero, num, suffix] = m;
+      const numPat = zero ? `0?${num}` : num;
+      const re = new RegExp(`(?:^|[^A-Z0-9])${prefix}[-_\\s]?${numPat}${suffix}(?![A-Z0-9])`, 'i');
+      if (re.test(base)) return item;
+    }
+    return null;
+  }
+
+  function isImageFile(file) {
+    return /^image\//i.test(file.mimeType || '') || /\.(png|jpe?g|webp|bmp|gif)$/i.test(file.originalName || '');
+  }
+
+  async function inspectImageFile(file, needBase64) {
+    const signedUrl = await storageCreateSignedUrl(file.storagePath, 1800, null);
+    const res = await fetch(signedUrl);
+    if (!res.ok) throw new Error(`读取图片失败 (${res.status})`);
+    const blob = await res.blob();
+    const objUrl = URL.createObjectURL(blob);
+    try {
+      const img = await new Promise((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error('图片解码失败'));
+        el.src = objUrl;
+      });
+      const width = img.naturalWidth || 0;
+      const height = img.naturalHeight || 0;
+      let base64 = null;
+      if (needBase64 && width > 0 && height > 0) {
+        const maxSide = 768;
+        const scale = Math.min(1, maxSide / Math.max(width, height));
+        const cw = Math.max(1, Math.round(width * scale));
+        const ch = Math.max(1, Math.round(height * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = cw;
+        canvas.height = ch;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(img, 0, 0, cw, ch);
+        base64 = canvas.toDataURL('image/jpeg', 0.72).split(',')[1];
+      }
+      return { width, height, ratio: height ? width / height : 0, base64 };
+    } finally {
+      URL.revokeObjectURL(objUrl);
+    }
+  }
+
+  async function callGeminiVisionBatch(apiKey, model, batchItems, spec, globalRuleText) {
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model || 'gemini-2.5-flash')}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    const manifest = batchItems.map((it, idx) => `${idx + 1}. 文件名: ${it.file.originalName}${it.asset ? `（对应编号 ${it.asset.code} ${it.asset.name}）` : ''}`).join('\n');
+    const prompt = [
+      '你是3D动画电影《沙漏：借命》的总导演AI验收官，请严格逐张审查以下图片。',
+      spec ? `【专项标准】${spec.visionRule}` : '【专项标准】检查画面清晰度、无乱码水印、符合任务要求。',
+      globalRuleText ? `【全局规范摘要】${globalRuleText.slice(0, 1200)}` : '',
+      '【本批待审图片顺序】',
+      manifest,
+      '请严格只输出 JSON 数组，不要输出任何 Markdown 代码块或多余文字。格式如下：',
+      '[{"filename":"原文件名","pass":true或false,"issue":"如果pass为true填空字符串，如果pass为false用一句简明中文指出具体违规问题及修改要求"}]'
+    ].filter(Boolean).join('\n');
+
+    const parts = [{ text: prompt }];
+    for (const it of batchItems) {
+      parts.push({ text: `图片：${it.file.originalName}` });
+      parts.push({ inline_data: { mime_type: 'image/jpeg', data: it.meta.base64 } });
+    }
+
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contents: [{ role: 'user', parts }],
+        generationConfig: { temperature: 0.1, responseMimeType: 'application/json' }
+      })
+    });
+    const j = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(j?.error?.message || `Gemini API 调用失败 (${res.status})`);
+    }
+    const rawText = j?.candidates?.[0]?.content?.parts?.[0]?.text || '[]';
+    const cleaned = rawText.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim();
+    const parsed = JSON.parse(cleaned);
+    return Array.isArray(parsed) ? parsed : [];
+  }
+
+  async function runAiAutoReview(folder, { triggeredByUpload = false } = {}) {
+    const panel = $('#ai-review-panel');
+    const btnAi = $('#btn-ai-review');
+    if (btnAi) btnAi.disabled = true;
+
+    const setProgress = (pct, title, logText, verdictCls = '') => {
+      if (!panel) return;
+      panel.classList.remove('hidden');
+      panel.innerHTML = `
+        <div class="ai-review-box ${verdictCls}">
+          <div class="ai-review-head">
+            <strong>🤖 ${esc(title)}</strong>
+            <span style="font-size:12px;color:var(--text-secondary);">${Math.round(pct)}%</span>
+          </div>
+          <div class="ai-progress-track"><div class="ai-progress-bar" style="width:${Math.min(100, Math.max(0, pct))}%"></div></div>
+          <div class="ai-log">${esc(logText)}</div>
+          <div id="ai-review-actions" class="meta-group hidden"></div>
+        </div>
+      `;
+    };
+
+    try {
+      const files = folder.files || [];
+      const imgFiles = files.filter(isImageFile);
+      const spec = detectFolderSpec(folder);
+      const cfg = state.aiSettings || {};
+      const hasGemini = Boolean(cfg.geminiApiKey && cfg.geminiApiKey.trim());
+
+      if (!files.length) {
+        setProgress(100, '文件夹为空，无法验收', '当前文件夹内没有任何已上传文件。', 'ai-verdict-fail');
+        if (btnAi) btnAi.disabled = false;
+        return;
+      }
+
+      setProgress(10, '第 1 关：正在核对文件数量与资产编号...', `共检测到 ${files.length} 个云端文件（其中图片 ${imgFiles.length} 张）。`);
+
+      const issues = [];
+      const warnings = [];
+      const matchedMap = new Map();
+      const duplicates = [];
+      const unrecognized = [];
+
+      if (spec) {
+        for (const f of imgFiles) {
+          const hit = matchAssetCode(f.originalName, spec);
+          if (!hit) {
+            unrecognized.push(f.originalName);
+          } else {
+            if (matchedMap.has(hit.code)) {
+              duplicates.push(`${hit.code}（${f.originalName}）`);
+            } else {
+              matchedMap.set(hit.code, f);
+            }
+          }
+        }
+        const missing = spec.items.filter(it => !matchedMap.has(it.code));
+        if (missing.length) {
+          issues.push(`【缺图 ${missing.length} 项】应交 ${spec.items.length} 项，当前仅匹配到 ${matchedMap.size} 项：\n` +
+            missing.map(m => `  - 缺 ${m.code}：${m.name}`).join('\n'));
+        }
+        if (duplicates.length) {
+          warnings.push(`【重复编号 ${duplicates.length} 个】${duplicates.slice(0, 8).join('、')}`);
+        }
+        if (unrecognized.length) {
+          warnings.push(`【未识别编号的文件 ${unrecognized.length} 个】请按标准编号命名（如 BG01_xxx.png / C01_xxx.png）：${unrecognized.slice(0, 8).join('、')}${unrecognized.length > 8 ? ' 等' : ''}`);
+        }
+      }
+
+      // 逐张读取图片尺寸，并在配有 Gemini Key 时顺手压缩缩略图
+      const inspected = [];
+      const badRatio = [];
+      const lowRes = [];
+      const batchConcurrency = 6;
+      for (let i = 0; i < imgFiles.length; i += batchConcurrency) {
+        const slice = imgFiles.slice(i, i + batchConcurrency);
+        const pct = 15 + Math.round(((i + slice.length) / Math.max(1, imgFiles.length)) * (hasGemini ? 35 : 75));
+        setProgress(pct, `第 1 关：正在检测图片比例与清晰度 (${Math.min(i + slice.length, imgFiles.length)}/${imgFiles.length})...`,
+          `已检测 ${i}/${imgFiles.length} 张图片...`);
+        const results = await Promise.all(slice.map(async (f) => {
+          try {
+            const meta = await inspectImageFile(f, hasGemini);
+            const asset = spec ? matchAssetCode(f.originalName, spec) : null;
+            if (spec && meta.width > 0 && meta.height > 0) {
+              if (Math.abs(meta.ratio - spec.expectRatio) > spec.ratioTolerance) {
+                badRatio.push(`${f.originalName}（实测 ${meta.width}×${meta.height}，非 16:9）`);
+              } else if (meta.width < spec.minWidth) {
+                lowRes.push(`${f.originalName}（${meta.width}×${meta.height}，低于 ${spec.minWidth}px 清晰度建议）`);
+              }
+            }
+            return { file: f, asset, meta };
+          } catch (err) {
+            issues.push(`【图片无法读取】${f.originalName}：${err.message}`);
+            return null;
+          }
+        }));
+        results.filter(Boolean).forEach(r => inspected.push(r));
+      }
+
+      if (badRatio.length) {
+        issues.push(`【画面比例不符 16:9（${badRatio.length} 张）】\n` + badRatio.map(s => `  - ${s}`).join('\n'));
+      }
+      if (lowRes.length) {
+        warnings.push(`【分辨率偏低提醒（${lowRes.length} 张）】` + lowRes.slice(0, 6).join('、'));
+      }
+
+      // 第 2 关：Gemini 多模态视觉审图
+      let visionSummary = '未配置 Gemini API Key，本次仅执行了第 1 关硬指标质检（数量/编号/16:9比例/清晰度）。';
+      const visionFails = [];
+      if (hasGemini && inspected.length) {
+        const globalDoc = state.docs.find(d => /01|全局提示词/.test(d.title || ''));
+        const globalRuleText = globalDoc ? globalDoc.content : '';
+        const visionBatchSize = 6;
+        let checkedCount = 0;
+        for (let i = 0; i < inspected.length; i += visionBatchSize) {
+          const batch = inspected.slice(i, i + visionBatchSize);
+          const pct = 52 + Math.round(((i + batch.length) / inspected.length) * 38);
+          setProgress(pct, `第 2 关：Gemini AI 正在逐张看图审片 (${Math.min(i + batch.length, inspected.length)}/${inspected.length})...`,
+            `模型：${cfg.geminiModel || 'gemini-2.5-flash'}\n当前已审完 ${checkedCount}/${inspected.length} 张，已发现 ${visionFails.length} 张画面问题...`);
+          try {
+            const verdicts = await callGeminiVisionBatch(cfg.geminiApiKey.trim(), cfg.geminiModel || 'gemini-2.5-flash', batch, spec, globalRuleText);
+            checkedCount += batch.length;
+            for (const v of verdicts) {
+              if (v && v.pass === false) {
+                visionFails.push(`${v.filename || '未命名图片'}：${v.issue || '不符合画面规范'}`);
+              }
+            }
+          } catch (err) {
+            warnings.push(`【Gemini 视觉审片中断】${err.message}`);
+            break;
+          }
+        }
+        if (visionFails.length) {
+          issues.push(`【Gemini 视觉审片不通过（${visionFails.length} 张）】\n` + visionFails.map(s => `  - ${s}`).join('\n'));
+          visionSummary = `Gemini 已逐张审完 ${checkedCount} 张图，发现 ${visionFails.length} 张画面不合规。`;
+        } else if (checkedCount > 0) {
+          visionSummary = `Gemini 已逐张审完 ${checkedCount} 张图，画面内容与画风全部合格！`;
+        }
+      }
+
+      const passed = issues.length === 0;
+      const reportLines = [
+        `[🤖 AI 自动验收官 · ${passed ? '✓ 验收通过' : '↩ 打回修改'}]`,
+        spec ? `核查标准：${spec.label}` : `核查对象：${folder.name}`,
+        `文件统计：共 ${files.length} 个云端文件（图片 ${imgFiles.length} 张）`,
+        `视觉审片：${visionSummary}`
+      ];
+      if (issues.length) {
+        reportLines.push('', '❌ 必须修改项：', ...issues);
+      }
+      if (warnings.length) {
+        reportLines.push('', '⚠️ 优化建议：', ...warnings);
+      }
+      if (passed) {
+        reportLines.push('', '✅ 数量、编号、16:9 比例与规范检查全部达标，允许进入下一步！');
+      }
+      const fullReport = reportLines.join('\n');
+
+      const shouldApply = state.user.role === 'owner' || cfg.autoApplyDecision !== false;
+      let appliedText = '';
+      if (shouldApply) {
+        setProgress(95, '正在写入验收结论并推送个人微信通知...', fullReport, passed ? 'ai-verdict-pass' : 'ai-verdict-fail');
+        try {
+          const res = await rpc('th_ai_review_folder', {
+            p_token: state.token,
+            p_folder_id: folder.id,
+            p_action: passed ? 'approve' : 'reject',
+            p_comment: fullReport
+          });
+          appliedText = res?.notified ? '（已自动更新状态并推送个人微信）' : '（已自动更新网页状态）';
+        } catch (err) {
+          // 兼容尚未运行 SQL v2 的情况：若是管理员则回退调用原有 th_review_folder
+          if (state.user.role === 'owner') {
+            await rpc('th_review_folder', {
+              p_token: state.token,
+              p_folder_id: folder.id,
+              p_action: passed ? 'approve' : 'reject',
+              p_comment: fullReport
+            });
+            appliedText = '（已自动更新网页状态；运行 SQL v2 后可开启微信推送）';
+          } else {
+            appliedText = `（自动落库提示：${err.message}）`;
+          }
+        }
+        await loadAllData();
+        const refreshed = state.folders.find(f => f.id === folder.id);
+        if (refreshed) renderFolderDrawer(refreshed);
+      }
+
+      const finalTitle = `${passed ? '✅ AI 验收通过（允许下一步）' : '↩️ AI 已自动打回修改'}${appliedText}`;
+      setProgress(100, finalTitle, fullReport, passed ? 'ai-verdict-pass' : 'ai-verdict-fail');
+
+      const wechatCopy = `【TeamHub AI 验收通报】\n任务：${folder.name}\n结论：${passed ? '✅ 验收通过，允许进入下一步' : '↩️ 已打回修改，请打开 TeamHub 按清单补齐/重做'}\n详情：${issues.length ? issues[0].split('\n').slice(0, 6).join('\n') : '全部达标！'}\n网址：${window.location.href.split('#')[0].split('?')[0]}`;
+      const actBox = $('#ai-review-actions');
+      if (actBox) {
+        actBox.classList.remove('hidden');
+        actBox.innerHTML = `<button type="button" class="btn btn-secondary btn-sm" id="btn-copy-ai-report">📋 复制微信群通报文案</button>`;
+        $('#btn-copy-ai-report')?.addEventListener('click', () => {
+          navigator.clipboard?.writeText(wechatCopy);
+          toast('已复制微信群通报文案，直接粘贴发群里即可');
+        });
+      }
+      if (!triggeredByUpload) {
+        toast(passed ? 'AI 验收通过！' : 'AI 已自动打回并写好修改清单');
+      }
+    } catch (e) {
+      setProgress(100, 'AI 验收运行出错', e.message || '未知错误', 'ai-verdict-fail');
+      toast('AI 验收失败：' + (e.message || '请稍后重试'));
+    } finally {
+      const b = $('#btn-ai-review');
+      if (b) b.disabled = false;
+    }
+  }
+
   function renderFolderDrawer(folder) {
     const isOwner = state.user.role === 'owner';
     const st = FOLDER_STATUS[folder.status] || FOLDER_STATUS.in_progress;
@@ -829,11 +1238,14 @@
         </div>
       </div>
 
+      <div id="ai-review-panel" class="hidden"></div>
+
       ${isOwner ? `
         <div class="read-panel">
-          <strong>👑 总负责人验收区（通过后允许进入下一步，不通过直接打回修改）</strong>
+          <strong>👑 总负责人验收区（支持 AI 自动审片验收，也可手动通过或打回）</strong>
           <input id="review-comment" type="text" placeholder="写下验收意见、下一步要求，或打回修改原因..." />
           <div class="meta-group">
+            <button class="btn btn-ai btn-sm" id="btn-ai-review">🤖 一键 AI 自动验收</button>
             <button class="btn btn-success btn-sm" id="btn-review-approve">✓ 验收通过（允许下一步）</button>
             <button class="btn btn-danger btn-sm" id="btn-review-reject">↩ 打回修改</button>
           </div>
@@ -856,7 +1268,7 @@
                   </div>
                   <span style="color:var(--text-secondary);">${fmtDate(r.createdAt)}</span>
                 </div>
-                <div class="comment-body">${esc(r.comment || '无附加意见')}</div>
+                <div class="comment-body" style="white-space:pre-wrap;">${esc(r.comment || '无附加意见')}</div>
               </div>
             `).join('')}
           </div>
@@ -900,7 +1312,18 @@
         }
         await loadAllData();
         openFolderDetail(folder.id);
-        toast(`已成功上传 ${files.length} 个文件至云端文件夹，等待总负责人验收！`);
+        const freshFolder = state.folders.find(f => f.id === folder.id);
+        if (freshFolder && state.aiSettings?.autoReviewOnUpload) {
+          toast(`已上传 ${files.length} 个文件，正在自动启动 AI 验收官核查...`);
+          runAiAutoReview(freshFolder, { triggeredByUpload: true });
+        } else {
+          rpc('th_notify_submission', {
+            p_token: state.token,
+            p_folder_id: folder.id,
+            p_file_count: files.length
+          }).catch(() => {});
+          toast(`已成功上传 ${files.length} 个文件至云端文件夹，等待总负责人验收！`);
+        }
       } catch (e) {
         toast(e.message);
         if (btnFile) { btnFile.disabled = false; btnFile.textContent = '📄 选择文件上传（支持多选）'; }
@@ -961,6 +1384,7 @@
         toast(action === 'approve' ? '已验收通过' : '已打回修改');
       } catch (e) { toast(e.message); }
     };
+    $('#btn-ai-review')?.addEventListener('click', () => runAiAutoReview(folder, { triggeredByUpload: false }));
     $('#btn-review-approve')?.addEventListener('click', () => submitReview('approve'));
     $('#btn-review-reject')?.addEventListener('click', () => submitReview('reject'));
 
@@ -998,6 +1422,85 @@
       navigator.clipboard?.writeText(currentUrl);
       toast('已复制云端网址');
     });
+
+    const oldAiCard = $('#ai-settings-card');
+    if (oldAiCard) oldAiCard.remove();
+
+    if (isOwner) {
+      const cfg = state.aiSettings || {
+        geminiApiKey: '',
+        geminiModel: 'gemini-2.5-flash',
+        pushplusToken: '',
+        autoReviewOnUpload: true,
+        autoApplyDecision: true
+      };
+      const aiCard = document.createElement('div');
+      aiCard.id = 'ai-settings-card';
+      aiCard.className = 'ai-settings-card';
+      aiCard.innerHTML = `
+        <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;">
+          <div>
+            <strong style="font-size:15px;">🤖 AI 自动验收官与个人微信推送设置（仅管理员可见）</strong>
+            <div style="font-size:12.5px;color:var(--text-secondary);margin-top:2px;">
+              不填任何 Key 也能免费用第 1 关硬指标质检（自动查缺图编号 + 16:9 比例）；填入免费 Key 后开启 Gemini 视觉审图与个人微信秒推
+            </div>
+          </div>
+          <span class="pill ${cfg.hasGeminiKey ? 'pill-green' : 'pill-amber'}">${cfg.hasGeminiKey ? '✓ Gemini 审图已就绪' : '仅硬指标质检'}</span>
+        </div>
+        <div class="ai-settings-grid">
+          <div class="field">
+            <label>Gemini API Key（Google AI Studio 免费申请，用于看图审片）</label>
+            <input id="cfg-gemini-key" type="password" value="${esc(cfg.geminiApiKey || '')}" placeholder="粘贴 AIza... 开头的免费密钥" autocomplete="off" />
+          </div>
+          <div class="field">
+            <label>Gemini 模型</label>
+            <select id="cfg-gemini-model">
+              <option value="gemini-2.5-flash" ${(cfg.geminiModel || 'gemini-2.5-flash') === 'gemini-2.5-flash' ? 'selected' : ''}>gemini-2.5-flash（推荐 · 免费额度高且快）</option>
+              <option value="gemini-2.5-pro" ${cfg.geminiModel === 'gemini-2.5-pro' ? 'selected' : ''}>gemini-2.5-pro（更严格 · 适合终审）</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>个人微信 PushPlus Token（pushplus.plus 微信扫码免费领）</label>
+            <input id="cfg-pushplus-token" type="password" value="${esc(cfg.pushplusToken || '')}" placeholder="粘贴 32 位 PushPlus Token" autocomplete="off" />
+          </div>
+        </div>
+        <div class="ai-settings-checks">
+          <label><input id="cfg-auto-upload" type="checkbox" ${cfg.autoReviewOnUpload !== false ? 'checked' : ''} /> 成员上传完成后自动触发 AI 验收</label>
+          <label><input id="cfg-auto-apply" type="checkbox" ${cfg.autoApplyDecision !== false ? 'checked' : ''} /> AI 审完自动点「验收通过」或「打回修改」</label>
+        </div>
+        <div class="meta-group">
+          <button type="button" class="btn btn-primary btn-sm" id="btn-save-ai-cfg">💾 保存 AI 与微信通知配置</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-test-wechat">📱 发送测试微信通知</button>
+        </div>
+      `;
+      $('#lan-info-card').insertAdjacentElement('afterend', aiCard);
+
+      $('#btn-save-ai-cfg')?.addEventListener('click', async () => {
+        try {
+          await rpc('th_save_ai_settings', {
+            p_token: state.token,
+            p_gemini_api_key: $('#cfg-gemini-key').value.trim(),
+            p_gemini_model: $('#cfg-gemini-model').value,
+            p_pushplus_token: $('#cfg-pushplus-token').value.trim(),
+            p_auto_review_on_upload: $('#cfg-auto-upload').checked,
+            p_auto_apply_decision: $('#cfg-auto-apply').checked
+          });
+          await loadAllData();
+          toast('AI 自动验收与微信推送配置已保存到云端！');
+        } catch (e) {
+          toast('保存失败（请先在 Supabase 运行 supabase-upgrade-ai-review.sql）：' + e.message);
+        }
+      });
+
+      $('#btn-test-wechat')?.addEventListener('click', async () => {
+        try {
+          await rpc('th_test_wechat_notify', { p_token: state.token });
+          toast('测试消息已发往你的个人微信，请留意微信服务号弹窗！');
+        } catch (e) {
+          toast('测试失败：' + e.message);
+        }
+      });
+    }
 
     $('#team-list').innerHTML = state.users.map(u => `
       <div class="member-card" style="${u.active ? '' : 'opacity:0.55;'}">
