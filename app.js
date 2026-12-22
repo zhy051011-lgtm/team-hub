@@ -72,12 +72,14 @@
     token: localStorage.getItem(TOKEN_KEY) || '',
     user: null,
     users: [],
+    docs: [],
     ideas: [],
     folders: [],
-    activeTab: 'ideas',
+    activeTab: 'docs',
     ideaFilter: 'all',
     ideaSearch: '',
     folderFilter: 'all',
+    openDocId: null,
     openIdeaId: null,
     openFolderId: null
   };
@@ -172,6 +174,7 @@
   async function loadAllData() {
     const data = await rpc('th_get_dashboard', { p_token: state.token });
     state.users = data.users || [];
+    state.docs = data.docs || [];
     state.ideas = data.ideas || [];
     state.folders = data.folders || [];
     renderBadges();
@@ -179,6 +182,12 @@
   }
 
   function renderBadges() {
+    const b0 = $('#nav-docs-badge');
+    if (b0) {
+      b0.textContent = state.docs.length;
+      b0.classList.toggle('hidden', state.docs.length === 0);
+    }
+
     const unreadCount = state.ideas.filter(i => !i.isReadByMe && i.status !== 'archived').length;
     const b1 = $('#nav-unread-badge');
     b1.textContent = unreadCount;
@@ -197,9 +206,254 @@
     $(`#tab-${state.activeTab}`).classList.remove('hidden');
     $$('.nav-item').forEach(btn => btn.classList.toggle('active', btn.dataset.tab === state.activeTab));
 
+    if (state.activeTab === 'docs') renderDocs();
     if (state.activeTab === 'ideas') renderIdeas();
     if (state.activeTab === 'folders') renderFolders();
     if (state.activeTab === 'team') renderTeam();
+  }
+
+  function renderMarkdown(md) {
+    const lines = String(md || '').replace(/\r\n/g, '\n').split('\n');
+    let out = [];
+    let inCode = false;
+    let codeBuf = [];
+    let inUl = false;
+    let inOl = false;
+    let tableRows = [];
+
+    const inline = (s) => esc(s)
+      .replace(/`([^`]+)`/g, '<code>$1</code>')
+      .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+
+    const flushLists = () => {
+      if (inUl) { out.push('</ul>'); inUl = false; }
+      if (inOl) { out.push('</ol>'); inOl = false; }
+    };
+    const flushTable = () => {
+      if (!tableRows.length) return;
+      const parseRow = (r) => r.trim().replace(/^\||\|$/g, '').split('|').map(c => c.trim());
+      const headers = parseRow(tableRows[0]);
+      let start = 1;
+      if (tableRows.length > 1 && /^[\s|:-]+$/.test(tableRows[1])) start = 2;
+      let html = '<table><thead><tr>' + headers.map(h => `<th>${inline(h)}</th>`).join('') + '</tr></thead><tbody>';
+      for (let i = start; i < tableRows.length; i++) {
+        const cells = parseRow(tableRows[i]);
+        html += '<tr>' + cells.map(c => `<td>${inline(c)}</td>`).join('') + '</tr>';
+      }
+      html += '</tbody></table>';
+      out.push(html);
+      tableRows = [];
+    };
+
+    for (const raw of lines) {
+      const trimmed = raw.trim();
+      if (trimmed.startsWith('```')) {
+        flushLists(); flushTable();
+        if (!inCode) { inCode = true; codeBuf = []; }
+        else { out.push(`<pre><code>${esc(codeBuf.join('\n'))}</code></pre>`); inCode = false; }
+        continue;
+      }
+      if (inCode) { codeBuf.push(raw); continue; }
+
+      if (trimmed.startsWith('|') && trimmed.endsWith('|')) {
+        flushLists();
+        tableRows.push(trimmed);
+        continue;
+      } else { flushTable(); }
+
+      if (!trimmed) { flushLists(); continue; }
+      if (/^---+$/.test(trimmed)) { flushLists(); continue; }
+
+      const hMatch = trimmed.match(/^(#{1,3})\s+(.*)$/);
+      if (hMatch) {
+        flushLists();
+        const lvl = hMatch[1].length;
+        out.push(`<h${lvl}>${inline(hMatch[2])}</h${lvl}>`);
+        continue;
+      }
+      if (trimmed.startsWith('> ')) {
+        flushLists();
+        out.push(`<blockquote>${inline(trimmed.slice(2))}</blockquote>`);
+        continue;
+      }
+      const ulMatch = trimmed.match(/^[-*]\s+(.*)$/);
+      if (ulMatch) {
+        if (inOl) { out.push('</ol>'); inOl = false; }
+        if (!inUl) { out.push('<ul>'); inUl = true; }
+        out.push(`<li>${inline(ulMatch[1])}</li>`);
+        continue;
+      }
+      const olMatch = trimmed.match(/^\d+\.\s+(.*)$/);
+      if (olMatch) {
+        if (inUl) { out.push('</ul>'); inUl = false; }
+        if (!inOl) { out.push('<ol>'); inOl = true; }
+        out.push(`<li>${inline(olMatch[1])}</li>`);
+        continue;
+      }
+      flushLists();
+      out.push(`<p>${inline(raw)}</p>`);
+    }
+    if (inCode) out.push(`<pre><code>${esc(codeBuf.join('\n'))}</code></pre>`);
+    flushLists(); flushTable();
+    return out.join('');
+  }
+
+  function renderDocs() {
+    const list = $('#docs-list');
+    if (!list) return;
+    if (!state.docs.length) {
+      list.innerHTML = `<div class="empty-state">暂无全局规范文档。管理员可点击右上角「新建规范文档」或执行初始化脚本导入。</div>`;
+      return;
+    }
+    list.innerHTML = state.docs.map(doc => {
+      const editors = (doc.editableUsernames || []).map(u => `@${u}`).join(' / ');
+      const permText = doc.canEdit
+        ? '✏️ 你可在线编辑'
+        : (editors ? `👀 全员只读 · 授权编辑：${editors}` : '👀 全员只读');
+      const excerpt = String(doc.content || '').replace(/[#>*`|]/g, '').slice(0, 140);
+      return `
+        <article class="doc-card" data-doc-id="${esc(doc.id)}">
+          <div class="doc-head">
+            <div class="doc-title">📘 ${esc(doc.title)}</div>
+            <span class="pill ${doc.canEdit ? 'pill-green' : 'pill-blue'}">${esc(doc.category || '全局规范')}</span>
+          </div>
+          <div class="doc-excerpt">${esc(excerpt)}...</div>
+          <div class="doc-meta">
+            <span>${esc(permText)}</span>
+            <span>${doc.updatedBy ? `${esc(doc.updatedBy.name)} 更新于 ` : ''}${fmtDate(doc.updatedAt)}</span>
+          </div>
+        </article>`;
+    }).join('');
+
+    $$('.doc-card').forEach(card => {
+      card.addEventListener('click', () => openDocDetail(card.dataset.docId));
+    });
+  }
+
+  function openDocDetail(docId, isEditing = false) {
+    const doc = state.docs.find(d => d.id === docId);
+    if (!doc) return;
+    state.openDocId = docId;
+    state.openIdeaId = null;
+    state.openFolderId = null;
+    renderDocDrawer(doc, isEditing);
+    openDrawer();
+  }
+
+  function renderDocDrawer(doc, isEditing = false) {
+    const editors = (doc.editableUsernames || []).map(u => `@${u}`).join('、');
+    $('#drawer-title').textContent = `📘 ${doc.title}`;
+    $('#drawer-body').innerHTML = `
+      <div class="meta-group" style="justify-content:space-between;">
+        <div class="meta-group">
+          <span class="pill pill-blue">${esc(doc.category || '全局规范')}</span>
+          <span class="pill ${doc.canEdit ? 'pill-green' : 'pill-neutral'}">${doc.canEdit ? '✏️ 你有编辑权限' : '👀 全员只读'}</span>
+          ${editors ? `<span class="pill pill-purple">授权编辑：管理员 / ${esc(editors)}</span>` : ''}
+        </div>
+        <div class="meta-group">
+          ${!isEditing ? `<button class="btn btn-secondary btn-sm" id="btn-doc-copy">复制全文</button>` : ''}
+          ${!isEditing ? `<button class="btn btn-secondary btn-sm" id="btn-doc-dl">下载 .md</button>` : ''}
+          ${doc.canEdit && !isEditing ? `<button class="btn btn-primary btn-sm" id="btn-doc-edit">✏️ 在线编辑</button>` : ''}
+        </div>
+      </div>
+      <div style="font-size:12px;color:var(--text-secondary);">
+        最后更新：${doc.updatedBy ? esc(doc.updatedBy.name) : '管理员'} · ${fmtDate(doc.updatedAt)}
+      </div>
+      ${isEditing ? `
+        <form id="doc-edit-form" class="form-stack">
+          <div class="field">
+            <label>文档标题</label>
+            <input id="doc-edit-title" type="text" value="${esc(doc.title)}" ${state.user.role === 'owner' ? '' : 'readonly'} />
+          </div>
+          <div class="field">
+            <label>Markdown 正文（保存后全员实时同步）</label>
+            <textarea id="doc-edit-content" class="doc-editor-textarea" required>${esc(doc.content)}</textarea>
+          </div>
+          <div class="meta-group">
+            <button type="submit" class="btn btn-primary">💾 保存修改</button>
+            <button type="button" class="btn btn-secondary" id="btn-doc-cancel">取消</button>
+          </div>
+        </form>
+      ` : `<div class="md-body">${renderMarkdown(doc.content)}</div>`}
+    `;
+
+    $('#btn-doc-copy')?.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(doc.content || '');
+        toast('已复制完整规范内容');
+      } catch { toast('复制失败，请手动选中复制'); }
+    });
+    $('#btn-doc-dl')?.addEventListener('click', () => {
+      const blob = new Blob([doc.content || ''], { type: 'text/markdown;charset=utf-8' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `${doc.title.replace(/[\\/:*?"<>|]/g, '_')}.md`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+    });
+    $('#btn-doc-edit')?.addEventListener('click', () => renderDocDrawer(doc, true));
+    $('#btn-doc-cancel')?.addEventListener('click', () => renderDocDrawer(doc, false));
+    $('#doc-edit-form')?.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const btn = ev.target.querySelector('button[type="submit"]');
+      if (btn) { btn.disabled = true; btn.textContent = '保存中...'; }
+      try {
+        await rpc('th_save_doc', {
+          p_token: state.token,
+          p_doc_id: doc.id,
+          p_title: $('#doc-edit-title').value,
+          p_content: $('#doc-edit-content').value
+        });
+        await loadAllData();
+        openDocDetail(doc.id, false);
+        toast('全局规范已保存并同步给全队！');
+      } catch (e) {
+        toast(e.message);
+        if (btn) { btn.disabled = false; btn.textContent = '💾 保存修改'; }
+      }
+    });
+  }
+
+  function openNewDocModal() {
+    openModal('新建全局规范文档', `
+      <form id="new-doc-form" class="form-stack">
+        <div class="field">
+          <label>文档标题</label>
+          <input id="nd-title" type="text" placeholder="例如：01 全局提示词与负面词 v3" required />
+        </div>
+        <div class="form-row">
+          <div class="field">
+            <label>分类标签</label>
+            <input id="nd-cat" type="text" value="全局规范" />
+          </div>
+          <div class="field">
+            <label>授权可编辑账号（逗号分隔）</label>
+            <input id="nd-editors" type="text" placeholder="例如：wcy, lj" />
+          </div>
+        </div>
+        <div class="field">
+          <label>Markdown 正文</label>
+          <textarea id="nd-content" style="min-height:180px;" required></textarea>
+        </div>
+        <button type="submit" class="btn btn-primary btn-full">发布到全局规范</button>
+      </form>
+    `);
+    $('#new-doc-form').addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const editors = $('#nd-editors').value.split(/[,，\s]+/).map(s => s.trim().toLowerCase()).filter(Boolean);
+      try {
+        await rpc('th_create_doc', {
+          p_token: state.token,
+          p_title: $('#nd-title').value,
+          p_category: $('#nd-cat').value,
+          p_content: $('#nd-content').value,
+          p_editable_usernames: editors
+        });
+        closeModal();
+        await loadAllData();
+        toast('全局规范已发布');
+      } catch (e) { toast(e.message); }
+    });
   }
 
   function renderIdeas() {
@@ -528,13 +782,17 @@
 
       ${folder.canUpload ? `
         <div id="upload-dropzone" class="dropzone">
-          <p style="font-weight:600;margin-bottom:6px;">把做好的成果文件拖到这里，或点击选择文件上传云端</p>
-          <p style="font-size:12px;color:var(--text-secondary);margin-bottom:12px;">24小时云端直传，其他同事关机也能交作业（免费云端版单文件上限 50 MB）</p>
+          <p style="font-weight:600;margin-bottom:6px;">把做好的成果文件或文件夹拖到这里，或点击下方按钮上传云端</p>
+          <p style="font-size:12px;color:var(--text-secondary);margin-bottom:12px;">支持单文件、多文件或整个文件夹批量提交（单文件上限 50 MB），提交后自动进入「待验收」等待总负责人审核</p>
           <div style="display:flex;gap:8px;max-width:440px;margin:0 auto 10px;">
-            <input id="upload-note" type="text" placeholder="可选：本次提交说明（如 v1初稿 / 已按意见修改）" />
+            <input id="upload-note" type="text" placeholder="可选：本次提交说明（如 v1初稿 / 已按打回意见修改）" />
           </div>
-          <input id="upload-input" type="file" class="hidden" />
-          <button type="button" class="btn btn-primary btn-sm" id="btn-pick-file">选择文件并上传云端</button>
+          <input id="upload-input" type="file" multiple class="hidden" />
+          <input id="upload-dir-input" type="file" webkitdirectory directory multiple class="hidden" />
+          <div class="upload-btn-row">
+            <button type="button" class="btn btn-primary btn-sm" id="btn-pick-file">📄 选择文件上传（支持多选）</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-pick-dir">📂 上传整个文件夹</button>
+          </div>
         </div>
       ` : `
         <div class="info-banner" style="margin-bottom:0;">
@@ -573,10 +831,10 @@
 
       ${isOwner ? `
         <div class="read-panel">
-          <strong>管理员验收区</strong>
-          <input id="review-comment" type="text" placeholder="写下验收意见或修改要求..." />
+          <strong>👑 总负责人验收区（通过后允许进入下一步，不通过直接打回修改）</strong>
+          <input id="review-comment" type="text" placeholder="写下验收意见、下一步要求，或打回修改原因..." />
           <div class="meta-group">
-            <button class="btn btn-success btn-sm" id="btn-review-approve">✓ 验收通过</button>
+            <button class="btn btn-success btn-sm" id="btn-review-approve">✓ 验收通过（允许下一步）</button>
             <button class="btn btn-danger btn-sm" id="btn-review-reject">↩ 打回修改</button>
           </div>
         </div>
@@ -606,42 +864,54 @@
       ` : ''}
     `;
 
-    const doUpload = async (fileObj) => {
-      if (!fileObj) return;
-      if (fileObj.size > 50 * 1024 * 1024) {
-        toast('单个文件超过 50 MB 上限，请压缩后再试');
+    const doUploadBatch = async (fileList) => {
+      const files = Array.from(fileList || []).filter(f => f && f.name && !f.name.startsWith('.DS_Store'));
+      if (!files.length) return;
+      const tooBig = files.find(f => f.size > 50 * 1024 * 1024);
+      if (tooBig) {
+        toast(`文件 ${tooBig.name} 超过 50 MB 上限，请压缩后再试`);
         return;
       }
-      const btn = $('#btn-pick-file');
-      if (btn) { btn.disabled = true; btn.textContent = '正在上传云端...'; }
+      const btnFile = $('#btn-pick-file');
+      const btnDir = $('#btn-pick-dir');
+      if (btnFile) btnFile.disabled = true;
+      if (btnDir) btnDir.disabled = true;
+      const noteVal = $('#upload-note')?.value.trim() || '';
       try {
-        const dotIdx = fileObj.name.lastIndexOf('.');
-        const ext = dotIdx >= 0 ? fileObj.name.slice(dotIdx).replace(/[^a-zA-Z0-9.]/g, '').slice(0, 12) : '';
-        const rand = Math.random().toString(36).slice(2, 10);
-        const storagePath = `${folder.id}/${Date.now()}_${rand}${ext}`;
+        for (let i = 0; i < files.length; i++) {
+          const fileObj = files[i];
+          if (btnFile) btnFile.textContent = `正在上传 ${i + 1}/${files.length}...`;
+          const dotIdx = fileObj.name.lastIndexOf('.');
+          const ext = dotIdx >= 0 ? fileObj.name.slice(dotIdx).replace(/[^a-zA-Z0-9.]/g, '').slice(0, 12) : '';
+          const rand = Math.random().toString(36).slice(2, 10);
+          const storagePath = `${folder.id}/${Date.now()}_${rand}${ext}`;
+          const displayName = fileObj.webkitRelativePath || fileObj.name;
 
-        await storageUpload(storagePath, fileObj);
-
-        await rpc('th_add_folder_file', {
-          p_token: state.token,
-          p_folder_id: folder.id,
-          p_orig_name: fileObj.name,
-          p_storage_path: storagePath,
-          p_mime: fileObj.type || 'application/octet-stream',
-          p_size: fileObj.size,
-          p_note: $('#upload-note')?.value.trim() || ''
-        });
+          await storageUpload(storagePath, fileObj);
+          await rpc('th_add_folder_file', {
+            p_token: state.token,
+            p_folder_id: folder.id,
+            p_orig_name: displayName,
+            p_storage_path: storagePath,
+            p_mime: fileObj.type || (ext === '.md' ? 'text/markdown' : 'application/octet-stream'),
+            p_size: fileObj.size,
+            p_note: noteVal
+          });
+        }
         await loadAllData();
         openFolderDetail(folder.id);
-        toast('文件已成功上传至云端文件夹！');
+        toast(`已成功上传 ${files.length} 个文件至云端文件夹，等待总负责人验收！`);
       } catch (e) {
         toast(e.message);
-        if (btn) { btn.disabled = false; btn.textContent = '选择文件并上传云端'; }
+        if (btnFile) { btnFile.disabled = false; btnFile.textContent = '📄 选择文件上传（支持多选）'; }
+        if (btnDir) btnDir.disabled = false;
       }
     };
 
     $('#btn-pick-file')?.addEventListener('click', () => $('#upload-input').click());
-    $('#upload-input')?.addEventListener('change', (ev) => doUpload(ev.target.files[0]));
+    $('#btn-pick-dir')?.addEventListener('click', () => $('#upload-dir-input').click());
+    $('#upload-input')?.addEventListener('change', (ev) => doUploadBatch(ev.target.files));
+    $('#upload-dir-input')?.addEventListener('change', (ev) => doUploadBatch(ev.target.files));
 
     const dz = $('#upload-dropzone');
     if (dz) {
@@ -650,7 +920,7 @@
       dz.addEventListener('drop', (e) => {
         e.preventDefault();
         dz.classList.remove('dragover');
-        if (e.dataTransfer.files[0]) doUpload(e.dataTransfer.files[0]);
+        if (e.dataTransfer.files?.length) doUploadBatch(e.dataTransfer.files);
       });
     }
 
@@ -1066,6 +1336,7 @@
     $('#me-role').textContent = user.role === 'owner' ? '👑 创建者 · 最高权限' : (user.title || '团队成员');
 
     const isOwner = user.role === 'owner';
+    $('#btn-new-doc')?.classList.toggle('hidden', !isOwner);
     $('#btn-new-folder').classList.toggle('hidden', !isOwner);
     $('#btn-new-user').classList.toggle('hidden', !isOwner);
 
@@ -1116,6 +1387,7 @@
     });
 
     $('#btn-change-pwd').addEventListener('click', openChangePwdModal);
+    $('#btn-new-doc')?.addEventListener('click', openNewDocModal);
     $('#btn-new-idea').addEventListener('click', openNewIdeaModal);
     $('#btn-new-folder').addEventListener('click', () => openCreateFolderModal());
     $('#btn-new-user').addEventListener('click', openNewUserModal);

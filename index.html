@@ -52,6 +52,11 @@
       </div>
 
       <nav class="nav-list">
+        <button class="nav-item" data-tab="docs">
+          <span class="nav-icon">📘</span>
+          <span>全局规范</span>
+          <span id="nav-docs-badge" class="badge-pill subtle hidden">0</span>
+        </button>
         <button class="nav-item active" data-tab="ideas">
           <span class="nav-icon">💡</span>
           <span>想法广场</span>
@@ -84,6 +89,18 @@
     </aside>
 
     <main class="main-content">
+      <section id="tab-docs" class="tab-panel hidden">
+        <header class="page-header">
+          <div>
+            <h2>全局规范与项目手册</h2>
+            <p class="subtitle">全员随时点开阅读；获得授权的编导/全能成员可直接在线修改并同步给全队</p>
+          </div>
+          <button id="btn-new-doc" class="btn btn-primary hidden">+ 新建规范文档</button>
+        </header>
+
+        <div id="docs-list" class="doc-grid"></div>
+      </section>
+
       <section id="tab-ideas" class="tab-panel">
         <header class="page-header">
           <div>
