@@ -235,6 +235,84 @@
     if (state.activeTab === 'team') renderTeam();
   }
 
+  function buildFolderAttribution(folder, cleanText, ann) {
+    const files = folder.files || [];
+    // 1. 严格统计「实际上传过文件的成员」（含文件数与最新提交时间）
+    const uploaderMap = new Map();
+    for (const file of files) {
+      const uid = file.uploaderId || file.uploader?.id || 'unknown';
+      if (!uploaderMap.has(uid)) {
+        uploaderMap.set(uid, {
+          id: uid,
+          user: file.uploader || { id: uid, name: '未知成员', avatarColor: '#64748b' },
+          count: 0,
+          latestAt: file.uploadedAt || ''
+        });
+      }
+      const entry = uploaderMap.get(uid);
+      entry.count++;
+      if (file.uploadedAt && (!entry.latestAt || new Date(file.uploadedAt) > new Date(entry.latestAt))) {
+        entry.latestAt = file.uploadedAt;
+      }
+    }
+    const actualUploaders = Array.from(uploaderMap.values()).sort((a, b) => b.count - a.count);
+    const actualIds = new Set(actualUploaders.map(u => u.id));
+    const nonUploadAssignees = (folder.assignees || []).filter(a => !actualIds.has(a.id));
+
+    // 2. 自动反查打回正文中被点名的文件/资产编号 → 精准追溯到唯一上传人
+    const tracedFiles = [];
+    const seenFileIds = new Set();
+    const pushTraced = (label, file) => {
+      if (!file || seenFileIds.has(file.id)) return;
+      seenFileIds.add(file.id);
+      tracedFiles.push({
+        label,
+        file,
+        uploaderId: file.uploaderId || file.uploader?.id || 'unknown',
+        uploaderName: file.uploader?.name || '未知',
+        uploader: file.uploader || { name: '未知', avatarColor: '#64748b' }
+      });
+    };
+
+    if (ann?.fileId || ann?.fileName) {
+      const hit = files.find(f => f.id === ann.fileId) || files.find(f => f.originalName === ann.fileName);
+      if (hit) pushTraced(splitFilePath(hit.originalName, folder.name).base, hit);
+    }
+
+    const txt = String(cleanText || '');
+    if (txt && files.length) {
+      const codeMatches = Array.from(new Set(
+        (txt.match(/(?:BGM0?\d|BG0?\d{1,2}|C0?\d{1,2}B?|P0?\d{1,2}|V0?\d|A\d|帧\d{3,4}|镜头\d{3,4})/gi) || [])
+          .map(s => s.toUpperCase())
+      ));
+      for (const code of codeMatches) {
+        const hit = files.find(f => String(f.originalName || '').toUpperCase().includes(code));
+        if (hit) pushTraced(code, hit);
+      }
+      for (const file of files) {
+        const base = splitFilePath(file.originalName, folder.name).base;
+        const stem = base.replace(/\.[^.]+$/, '');
+        if (stem.length >= 4 && txt.includes(stem)) {
+          pushTraced(base.slice(0, 20), file);
+        }
+      }
+    }
+
+    // 3. 精准路由归属人（不再把没传文件的同组成员一锅端）
+    let routeUserIds = [];
+    if (Array.isArray(ann?.targetUserIds) && ann.targetUserIds.length) {
+      routeUserIds = ann.targetUserIds;
+    } else if (tracedFiles.length) {
+      routeUserIds = Array.from(new Set(tracedFiles.map(t => t.uploaderId).filter(Boolean)));
+    } else if (actualUploaders.length) {
+      routeUserIds = actualUploaders.map(u => u.id);
+    } else {
+      routeUserIds = (folder.assignees || []).map(a => a.id);
+    }
+
+    return { actualUploaders, nonUploadAssignees, tracedFiles, routeUserIds };
+  }
+
   function renderInbox() {
     const listEl = $('#inbox-list');
     const memberBar = $('#inbox-member-bar');
@@ -268,26 +346,17 @@
     for (const f of state.folders) {
       const revs = f.reviews || [];
       if (!revs.length) continue;
-      // 收集本任务涉及的所有成员（指派负责人 + 实际上传过文件的署名成员）
-      const involvedMap = new Map();
-      (f.assignees || []).forEach(u => involvedMap.set(u.id, u));
-      (f.files || []).forEach(file => {
-        const uid = file.uploaderId || file.uploader?.id;
-        if (uid && !involvedMap.has(uid)) {
-          involvedMap.set(uid, file.uploader || { id: uid, name: '成员', avatarColor: '#64748b' });
-        }
-      });
-      const involvedIds = Array.from(involvedMap.keys());
-      const involvedUsers = Array.from(involvedMap.values());
-
-      if (state.inboxMember !== 'all' && !involvedIds.includes(state.inboxMember)) continue;
-
       const latest = revs[0];
       const isReject = latest.action !== 'approve';
       if (state.inboxFilter === 'reject' && !isReject) continue;
       if (state.inboxFilter === 'approve' && isReject) continue;
 
-      mails.push({ folder: f, review: latest, isReject, involvedUsers, totalReviews: revs.length });
+      const { cleanText, ann } = parseReviewAnnotation(latest.comment);
+      const attr = buildFolderAttribution(f, cleanText, ann);
+
+      if (state.inboxMember !== 'all' && !attr.routeUserIds.includes(state.inboxMember)) continue;
+
+      mails.push({ folder: f, review: latest, cleanText, ann, attr, isReject, totalReviews: revs.length });
     }
 
     // 优先把「打回待修改」排最前面，其次按时间倒序
@@ -297,13 +366,15 @@
     });
 
     if (!mails.length) {
-      listEl.innerHTML = `<div class="empty-state">📭 当前收件箱空空如也，没有待处理的打回通知！</div>`;
+      listEl.innerHTML = `<div class="empty-state">📭 当前视角下没有需要处理的打回通知！（仅精准展示实际上传人或被定向打回的任务）</div>`;
       return;
     }
 
     listEl.innerHTML = mails.map(m => {
-      const isAi = /^\[(?:🤖|🎨|🎬|📋|🧠)/.test(m.review.comment || '');
+      const { cleanText, ann, attr } = m;
+      const isAi = /^\[(?:🤖|🎨|🎬\s*分镜|📋|🧠)/.test(cleanText);
       const senderName = isAi ? 'AI 自动验收官' : (m.review.reviewer?.name || '管理员');
+      const annFile = ann ? ((m.folder.files || []).find(f => f.id === ann.fileId) || (m.folder.files || []).find(f => f.originalName === ann.fileName)) : null;
       return `
         <article class="inbox-mail-card ${m.isReject ? 'is-reject' : 'is-approve'}">
           <div class="inbox-mail-top">
@@ -313,20 +384,47 @@
             </div>
             <div class="meta-group">
               <span style="font-size:12px;color:var(--text-secondary);">${fmtDate(m.review.createdAt)}</span>
+              ${annFile ? `<button type="button" class="btn btn-ai btn-sm" data-mail-studio-folder="${esc(m.folder.id)}" data-mail-studio-file="${esc(annFile.id)}" data-mail-studio-rev="${esc(m.review.id)}" data-mail-studio-tc="${ann.timecode ?? ''}">🎬 直达圈画帧</button>` : ''}
               <button type="button" class="btn ${m.isReject ? 'btn-primary' : 'btn-secondary'} btn-sm" data-open-mail-folder="${esc(m.folder.id)}">
                 ${m.isReject ? '✏️ 立即前往修改' : '📂 打开查看'}
               </button>
             </div>
           </div>
-          <div class="inbox-mail-body">${esc(m.review.comment || '无附加意见')}</div>
-          <div class="inbox-mail-footer">
-            <div class="meta-group">
-              <span>发件人：<strong>${esc(senderName)}</strong></span>
-              <span>· 涉及署名成员：</span>
-              ${m.involvedUsers.length
-                ? m.involvedUsers.map(u => `<span class="uploader-sig-badge" style="margin-left:0;">${avatarHtml(u, true)}<span>${esc(u.name)}</span></span>`).join('')
-                : '<span>暂无</span>'}
+
+          <div class="trace-box">
+            <div class="trace-row">
+              <strong>📤 实际上传提交人：</strong>
+              ${attr.actualUploaders.length
+                ? attr.actualUploaders.map(u => `
+                    <span class="uploader-sig-badge" style="margin-left:0;border-color:var(--accent);">
+                      ${avatarHtml(u.user, true)}
+                      <strong>${esc(u.user.name || '未知')}</strong>
+                      <span style="color:var(--amber);font-weight:600;">传了 ${u.count} 件</span>
+                      <span style="color:var(--text-secondary);font-weight:400;">(${fmtDate(u.latestAt)})</span>
+                    </span>
+                  `).join('')
+                : '<span style="color:var(--text-secondary);">暂无文件上传记录</span>'}
+              ${attr.nonUploadAssignees.length
+                ? `<span style="color:var(--text-secondary);font-size:11.5px;margin-left:4px;">（未传文件的同组成员：${esc(attr.nonUploadAssignees.map(a => a.name).join('、'))}）</span>`
+                : ''}
             </div>
+            ${attr.tracedFiles.length ? `
+              <div class="trace-row">
+                <strong>🎯 被点名文件精准追溯到人：</strong>
+                ${attr.tracedFiles.slice(0, 10).map(t => `
+                  <button type="button" class="trace-file-chip" data-trace-folder="${esc(m.folder.id)}" data-trace-file="${esc(t.file.id)}" title="点击直接打开该文件审片">
+                    <span>${esc(t.label)}</span>
+                    <span>→</span>
+                    <strong>${esc(t.uploaderName)}</strong>
+                  </button>
+                `).join('')}
+              </div>
+            ` : ''}
+          </div>
+
+          <div class="inbox-mail-body">${esc(cleanText || '无附加意见')}</div>
+          <div class="inbox-mail-footer">
+            <span>发件人：<strong>${esc(senderName)}</strong></span>
             <span>共 ${m.totalReviews} 条往来记录</span>
           </div>
         </article>
@@ -336,6 +434,28 @@
     listEl.querySelectorAll('[data-open-mail-folder]').forEach(btn => {
       btn.addEventListener('click', () => {
         openFolderDetail(btn.dataset.openMailFolder);
+      });
+    });
+
+    listEl.querySelectorAll('[data-trace-file]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const fObj = state.folders.find(f => f.id === btn.dataset.traceFolder);
+        const fileObj = fObj?.files?.find(x => x.id === btn.dataset.traceFile);
+        if (fileObj && isMediaReviewable(fileObj)) {
+          openReviewStudio(btn.dataset.traceFolder, btn.dataset.traceFile);
+        } else {
+          openFolderDetail(btn.dataset.traceFolder);
+        }
+      });
+    });
+
+    listEl.querySelectorAll('[data-mail-studio-file]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const tc = btn.dataset.mailStudioTc !== '' ? Number(btn.dataset.mailStudioTc) : undefined;
+        openReviewStudio(btn.dataset.mailStudioFolder, btn.dataset.mailStudioFile, {
+          jumpTimecode: tc,
+          showReviewId: btn.dataset.mailStudioRev
+        });
       });
     });
   }
@@ -986,6 +1106,12 @@
     list.innerHTML = filtered.map(f => {
       const st = FOLDER_STATUS[f.status] || FOLDER_STATUS.in_progress;
       const track = detectFolderTrack(f);
+      const upCounts = new Map();
+      (f.files || []).forEach(file => {
+        const name = file.uploader?.name || '未知';
+        upCounts.set(name, (upCounts.get(name) || 0) + 1);
+      });
+      const upSummary = Array.from(upCounts.entries()).sort((a, b) => b[1] - a[1]);
       return `
         <article class="folder-card" data-folder-id="${esc(f.id)}">
           <div class="folder-head">
@@ -999,10 +1125,12 @@
           </div>
           <div class="folder-meta">
             <div class="avatar-stack">
-              <span>负责：</span>
-              ${f.assignees.length
-                ? f.assignees.map(u => `${avatarHtml(u, true)}<span>${esc(u.name)}</span>`).join('')
-                : '<span>未指派</span>'}
+              <span>${upSummary.length ? '📤 实传：' : '指派：'}</span>
+              ${upSummary.length
+                ? upSummary.map(([name, cnt]) => `<span class="pill pill-blue" style="padding:1px 7px;font-size:11px;">${esc(name)} · ${cnt}件</span>`).join('')
+                : (f.assignees.length
+                  ? f.assignees.map(u => `${avatarHtml(u, true)}<span>${esc(u.name)}</span>`).join('')
+                  : '<span>未指派</span>')}
             </div>
             <span>☁️ ${f.files.length} 个云端文件</span>
           </div>
@@ -1702,11 +1830,628 @@
     return { dir: `项目专属根目录（${String(folderName || '主目录').slice(0, 14)}）`, base: raw };
   }
 
+  function isVideoFile(file) {
+    return /^video\//i.test(file?.mimeType || '') || /\.(mp4|webm|mov|m4v|ogg)$/i.test(file?.originalName || '');
+  }
+
+  function isMediaReviewable(file) {
+    return isImageFile(file) || isVideoFile(file);
+  }
+
+  function fmtTimecode(sec) {
+    const s = Math.max(0, Number(sec) || 0);
+    const mm = String(Math.floor(s / 60)).padStart(2, '0');
+    const ss = String(Math.floor(s % 60)).padStart(2, '0');
+    const dd = String(Math.floor((s % 1) * 100)).padStart(2, '0');
+    return `${mm}:${ss}.${dd}`;
+  }
+
+  function parseReviewAnnotation(comment) {
+    const raw = String(comment || '');
+    const m = raw.match(/\n?<!--TH_ANN:([\s\S]*?)-->\s*$/);
+    if (!m) return { cleanText: raw, ann: null };
+    const cleanText = raw.slice(0, m.index).trim();
+    try {
+      return { cleanText, ann: JSON.parse(m[1]) };
+    } catch {
+      return { cleanText, ann: null };
+    }
+  }
+
+  function encodeReviewAnnotation(humanText, annObj) {
+    return `${humanText}\n<!--TH_ANN:${JSON.stringify(annObj)}-->`;
+  }
+
+  function buildFileReviewIndex(folder) {
+    const statusByFile = new Map();
+    const annsByFile = new Map();
+    const reviews = folder?.reviews || [];
+    for (const r of reviews) {
+      const { cleanText, ann } = parseReviewAnnotation(r.comment);
+      if (!ann || (!ann.fileId && !ann.fileName)) continue;
+      const keys = [ann.fileId, ann.fileName].filter(Boolean);
+      const item = {
+        reviewId: r.id,
+        authorName: r.reviewer?.name || '管理员',
+        createdAt: r.createdAt,
+        status: ann.status || r.action || 'reject',
+        timecode: typeof ann.timecode === 'number' ? ann.timecode : null,
+        strokes: Array.isArray(ann.strokes) ? ann.strokes : [],
+        text: ann.note || cleanText
+      };
+      for (const k of keys) {
+        if (!statusByFile.has(k) && (item.status === 'approve' || item.status === 'reject')) {
+          statusByFile.set(k, item.status);
+        }
+        if (!annsByFile.has(k)) annsByFile.set(k, []);
+        annsByFile.get(k).push(item);
+      }
+    }
+    return { statusByFile, annsByFile };
+  }
+
+  function normalizeStackKey(origName, folderName) {
+    const sp = splitFilePath(origName, folderName);
+    const dot = sp.base.lastIndexOf('.');
+    const stem = (dot > 0 ? sp.base.slice(0, dot) : sp.base)
+      .replace(/[-_\s]?v\d+$/i, '')
+      .replace(/\s*\(\d+\)$/, '')
+      .trim()
+      .toLowerCase();
+    const ext = dot > 0 ? sp.base.slice(dot).toLowerCase() : '';
+    return `${sp.dir.toLowerCase()}::${stem}${ext}`;
+  }
+
+  function stackFilesByVersion(list, folderName) {
+    const map = new Map();
+    for (const f of list) {
+      const key = normalizeStackKey(f.originalName, folderName);
+      if (!map.has(key)) map.set(key, []);
+      map.get(key).push(f);
+    }
+    return Array.from(map.entries()).map(([key, arr]) => {
+      arr.sort((a, b) => (b.version || 0) - (a.version || 0) || new Date(b.uploadedAt || 0) - new Date(a.uploadedAt || 0));
+      return { key, latest: arr[0], older: arr.slice(1), all: arr };
+    });
+  }
+
+  async function openReviewStudio(folderId, fileId, opts = {}) {
+    const backdrop = $('#review-studio-backdrop');
+    if (!backdrop) return;
+    const folder = state.folders.find(f => f.id === folderId);
+    if (!folder) return;
+
+    const allFiles = folder.files || [];
+    const mediaPlaylist = allFiles.filter(isMediaReviewable);
+    let currentFile = allFiles.find(f => f.id === fileId) || mediaPlaylist[0];
+    if (!currentFile) {
+      toast('未找到可审片的图片或视频文件');
+      return;
+    }
+
+    const isOwner = state.user.role === 'owner';
+    const isVideo = isVideoFile(currentFile);
+    const stackKey = normalizeStackKey(currentFile.originalName, folder.name);
+    const versionSiblings = allFiles
+      .filter(f => normalizeStackKey(f.originalName, folder.name) === stackKey && isMediaReviewable(f))
+      .sort((a, b) => (b.version || 0) - (a.version || 0));
+    const compareCandidates = versionSiblings.length >= 2
+      ? versionSiblings.filter(f => f.id !== currentFile.id)
+      : mediaPlaylist.filter(f => f.id !== currentFile.id);
+
+    const { statusByFile, annsByFile } = buildFileReviewIndex(folder);
+    const fileAnns = annsByFile.get(currentFile.id) || annsByFile.get(currentFile.originalName) || [];
+    const fileStatus = statusByFile.get(currentFile.id) || statusByFile.get(currentFile.originalName) || null;
+    const playIdx = mediaPlaylist.findIndex(f => f.id === currentFile.id);
+
+    let drawEnabled = false;
+    let drawColor = '#ef4444';
+    let draftStrokes = [];
+    let activeReplayStrokes = null;
+    let compareMode = Boolean(opts.compareMode && compareCandidates.length);
+    let compareFileId = compareCandidates[0]?.id || '';
+    let signedUrl = '';
+    let compareSignedUrl = '';
+
+    backdrop.classList.remove('hidden');
+    backdrop.innerHTML = `<div style="margin:auto;color:#94a3b8;font-size:14px;">🎬 正在加载云端高清审片素材...</div>`;
+
+    try {
+      signedUrl = await storageCreateSignedUrl(currentFile.storagePath, 3600, null);
+      if (compareMode && compareFileId) {
+        const cf = allFiles.find(f => f.id === compareFileId);
+        if (cf) compareSignedUrl = await storageCreateSignedUrl(cf.storagePath, 3600, null);
+      }
+    } catch (e) {
+      toast('加载素材失败：' + e.message);
+      backdrop.classList.add('hidden');
+      return;
+    }
+
+    const cleanupKeyHandler = (ev) => {
+      if (backdrop.classList.contains('hidden')) return;
+      if (ev.key === 'Escape') {
+        closeStudio();
+        return;
+      }
+      if (document.activeElement && /TEXTAREA|INPUT|SELECT/.test(document.activeElement.tagName)) return;
+      const vid = $('#rs-video');
+      if (!vid) return;
+      if (ev.key === ' ') {
+        ev.preventDefault();
+        if (vid.paused) vid.play(); else vid.pause();
+      } else if (ev.key === 'ArrowLeft') {
+        ev.preventDefault();
+        vid.pause();
+        vid.currentTime = Math.max(0, vid.currentTime - 1 / 24);
+      } else if (ev.key === 'ArrowRight') {
+        ev.preventDefault();
+        vid.pause();
+        vid.currentTime = Math.min(vid.duration || 999, vid.currentTime + 1 / 24);
+      }
+    };
+
+    const closeStudio = () => {
+      document.removeEventListener('keydown', cleanupKeyHandler);
+      backdrop.classList.add('hidden');
+      backdrop.innerHTML = '';
+    };
+    document.addEventListener('keydown', cleanupKeyHandler);
+
+    const statusPillHtml = fileStatus === 'approve'
+      ? '<span class="pill pill-green">✅ 单件已通过</span>'
+      : fileStatus === 'reject'
+        ? '<span class="pill pill-red">🔴 单件打回修改</span>'
+        : '<span class="pill pill-neutral">⏳ 待审片</span>';
+
+    const uploaderObj = currentFile.uploader || { name: '未知', avatarColor: '#64748b' };
+
+    backdrop.innerHTML = `
+      <div class="rs-topbar">
+        <div class="rs-title-group">
+          <span class="pill pill-purple">🎬 电影级内置审片室</span>
+          <span class="pill pill-blue">v${currentFile.version}</span>
+          <span class="rs-title" title="${esc(currentFile.originalName)}">${esc(currentFile.originalName)}</span>
+          ${statusPillHtml}
+          <span class="uploader-sig-badge" style="margin-left:0;">
+            ${avatarHtml(uploaderObj, true)}<span>${esc(uploaderObj.name || '未知')}</span>
+          </span>
+        </div>
+        <div class="meta-group">
+          ${mediaPlaylist.length > 1 ? `
+            <button type="button" class="btn btn-secondary btn-sm" id="rs-prev" ${playIdx <= 0 ? 'disabled' : ''}>◀ 上一个</button>
+            <span style="font-size:12px;color:#94a3b8;">${playIdx + 1}/${mediaPlaylist.length}</span>
+            <button type="button" class="btn btn-secondary btn-sm" id="rs-next" ${playIdx < 0 || playIdx >= mediaPlaylist.length - 1 ? 'disabled' : ''}>下一个 ▶</button>
+          ` : ''}
+          ${compareCandidates.length ? `
+            <button type="button" class="btn ${compareMode ? 'btn-primary' : 'btn-secondary'} btn-sm" id="rs-toggle-compare">
+              ⚖️ ${compareMode ? '退出左右对比' : (versionSiblings.length >= 2 ? `版本对比 (${versionSiblings.length}版)` : '左右对比')}
+            </button>
+          ` : ''}
+          <button type="button" class="btn btn-secondary btn-sm" id="rs-dl-orig">⬇ 原文件</button>
+          <button type="button" class="btn btn-danger btn-sm" id="rs-close">✕ 关闭 (Esc)</button>
+        </div>
+      </div>
+
+      <div class="rs-workspace">
+        <div class="rs-stage-col">
+          <div class="rs-stage-wrap" id="rs-stage-wrap">
+            ${compareMode ? `
+              <div class="rs-compare-grid">
+                <div class="rs-compare-pane">
+                  <div class="rs-compare-label">
+                    <strong>当前：v${currentFile.version} · ${esc(splitFilePath(currentFile.originalName, folder.name).base)}</strong>
+                    <span style="color:#94a3b8;">${fmtDate(currentFile.uploadedAt)}</span>
+                  </div>
+                  ${isVideo
+                    ? `<video id="rs-video" src="${esc(signedUrl)}" controls playsinline></video>`
+                    : `<img id="rs-img" src="${esc(signedUrl)}" alt="" />`}
+                </div>
+                <div class="rs-compare-pane">
+                  <div class="rs-compare-label">
+                    <select id="rs-compare-select" style="max-width:260px;padding:3px 8px;font-size:12px;">
+                      ${compareCandidates.map(c => `<option value="${esc(c.id)}" ${c.id === compareFileId ? 'selected' : ''}>对比：v${c.version} · ${esc(splitFilePath(c.originalName, folder.name).base)} (${fmtDate(c.uploadedAt)})</option>`).join('')}
+                    </select>
+                  </div>
+                  ${(() => {
+                    const cf = allFiles.find(f => f.id === compareFileId);
+                    if (!cf || !compareSignedUrl) return '<div style="color:#94a3b8;">未选择对比文件</div>';
+                    return isVideoFile(cf)
+                      ? `<video id="rs-video-cmp" src="${esc(compareSignedUrl)}" controls playsinline></video>`
+                      : `<img src="${esc(compareSignedUrl)}" alt="" />`;
+                  })()}
+                </div>
+              </div>
+            ` : `
+              <div class="rs-media-frame" id="rs-media-frame">
+                ${isVideo
+                  ? `<video id="rs-video" src="${esc(signedUrl)}" playsinline preload="metadata"></video>`
+                  : `<img id="rs-img" src="${esc(signedUrl)}" alt="" />`}
+                <canvas id="rs-canvas" class="rs-canvas"></canvas>
+              </div>
+            `}
+          </div>
+
+          <div class="rs-controls">
+            ${isVideo && !compareMode ? `
+              <div class="rs-timeline-wrap">
+                <input id="rs-scrubber" type="range" min="0" max="1000" value="0" step="1" />
+                <div id="rs-marker-layer" class="rs-marker-layer"></div>
+              </div>
+            ` : ''}
+            <div class="rs-bar-row">
+              <div class="meta-group">
+                ${isVideo && !compareMode ? `
+                  <button type="button" class="btn btn-primary btn-sm" id="rs-play">▶ 播放</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="rs-step-back" title="上一帧 (←)">◀| 帧</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="rs-step-fwd" title="下一帧 (→)">帧 |▶</button>
+                  <select id="rs-speed" style="width:auto;padding:4px 8px;font-size:12px;">
+                    <option value="0.5">0.5x</option>
+                    <option value="1" selected>1.0x</option>
+                    <option value="1.5">1.5x</option>
+                  </select>
+                  <span class="rs-timecode" id="rs-timecode">00:00.00 / 00:00.00</span>
+                ` : (compareMode && isVideo ? `<button type="button" class="btn btn-primary btn-sm" id="rs-sync-play">▶ 同步双屏播放/暂停</button>` : `<span style="font-size:12px;color:#94a3b8;">💡 开启画笔后可直接在画面上红笔圈出问题位置</span>`)}
+              </div>
+
+              ${!compareMode ? `
+                <div class="meta-group">
+                  <button type="button" class="btn btn-secondary btn-sm" id="rs-draw-toggle">✏️ 开启画面圈画</button>
+                  <button type="button" class="rs-swatch active" data-color="#ef4444" style="background:#ef4444;" title="红笔"></button>
+                  <button type="button" class="rs-swatch" data-color="#facc15" style="background:#facc15;" title="黄笔"></button>
+                  <button type="button" class="rs-swatch" data-color="#38bdf8" style="background:#38bdf8;" title="青笔"></button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="rs-draw-undo">↩ 撤销</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="rs-draw-clear">🧹 清空</button>
+                </div>
+              ` : ''}
+            </div>
+          </div>
+        </div>
+
+        <aside class="rs-sidebar">
+          <div class="rs-side-head">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+              <strong style="font-size:14px;">🎯 单文件批注与独立裁决</strong>
+              <span class="pill pill-neutral">${fileAnns.length} 条批注</span>
+            </div>
+            <div style="font-size:12px;color:#94a3b8;">
+              文件大小：${fmtSize(currentFile.size)} · 上传于 ${fmtDate(currentFile.uploadedAt)}
+            </div>
+          </div>
+
+          ${isOwner ? `
+            <div class="rs-side-compose">
+              <div style="display:flex;align-items:center;justify-content:space-between;font-size:12px;color:#cbd5e1;">
+                <span id="rs-draft-meta">${isVideo ? '⏱ 打点：00:00.00' : '🖼 画面批注'} · 圈画 0 笔</span>
+              </div>
+              <textarea id="rs-comment-input" placeholder="写下针对这一帧/这张图的具体修改意见（如：左上角盐壳穿模、人物误入空景）..."></textarea>
+              <div class="meta-group" style="justify-content:space-between;">
+                <button type="button" class="btn btn-danger btn-sm" id="rs-btn-reject" style="flex:1;">🔴 单件打回（含圈画）</button>
+                <button type="button" class="btn btn-success btn-sm" id="rs-btn-approve" style="flex:1;">✅ 单件通过</button>
+              </div>
+            </div>
+          ` : `
+            <div style="padding:10px 16px;font-size:12px;color:#94a3b8;border-bottom:1px solid rgba(255,255,255,0.08);">
+              点击下方任意批注卡片，即可自动跳到对应时间码并亮出导演的红笔圈画。
+            </div>
+          `}
+
+          <div class="rs-side-list" id="rs-ann-list">
+            ${fileAnns.length ? fileAnns.map((a, idx) => `
+              <div class="rs-ann-item ${a.status === 'approve' ? 'is-approve' : 'is-reject'}" data-ann-idx="${idx}">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;">
+                  <div class="meta-group">
+                    <span class="pill ${a.status === 'approve' ? 'pill-green' : 'pill-red'}">${a.status === 'approve' ? '✅ 通过' : '🔴 打回'}</span>
+                    ${a.timecode !== null ? `<span class="rs-timecode" style="padding:1px 6px;font-size:11px;">⏱ ${fmtTimecode(a.timecode)}</span>` : ''}
+                    ${a.strokes?.length ? `<span class="pill pill-purple">✏️ 含圈画</span>` : ''}
+                  </div>
+                  <span style="font-size:11px;color:#94a3b8;">${fmtDate(a.createdAt)}</span>
+                </div>
+                <div style="font-size:13px;line-height:1.55;color:#e2e8f0;white-space:pre-wrap;">${esc(a.text || '无文字备注')}</div>
+              </div>
+            `).join('') : '<div style="font-size:12.5px;color:#64748b;text-align:center;padding:28px 10px;">该文件暂无时间码或圈画批注。</div>'}
+          </div>
+        </aside>
+      </div>
+    `;
+
+    $('#rs-close')?.addEventListener('click', closeStudio);
+    $('#rs-dl-orig')?.addEventListener('click', () => openCloudFile(currentFile.storagePath, currentFile.originalName, false));
+    $('#rs-prev')?.addEventListener('click', () => {
+      if (playIdx > 0) { closeStudio(); openReviewStudio(folderId, mediaPlaylist[playIdx - 1].id); }
+    });
+    $('#rs-next')?.addEventListener('click', () => {
+      if (playIdx >= 0 && playIdx < mediaPlaylist.length - 1) { closeStudio(); openReviewStudio(folderId, mediaPlaylist[playIdx + 1].id); }
+    });
+    $('#rs-toggle-compare')?.addEventListener('click', () => {
+      closeStudio();
+      openReviewStudio(folderId, currentFile.id, { compareMode: !compareMode });
+    });
+    $('#rs-compare-select')?.addEventListener('change', async (ev) => {
+      const cf = allFiles.find(f => f.id === ev.target.value);
+      if (!cf) return;
+      try {
+        const u = await storageCreateSignedUrl(cf.storagePath, 3600, null);
+        const rightPane = backdrop.querySelectorAll('.rs-compare-pane')[1];
+        if (rightPane) {
+          const oldMedia = rightPane.querySelector('img, video');
+          if (oldMedia) oldMedia.remove();
+          const el = document.createElement(isVideoFile(cf) ? 'video' : 'img');
+          el.src = u;
+          if (isVideoFile(cf)) { el.controls = true; el.playsInline = true; el.id = 'rs-video-cmp'; }
+          rightPane.appendChild(el);
+        }
+      } catch (e) { toast(e.message); }
+    });
+    $('#rs-sync-play')?.addEventListener('click', () => {
+      const v1 = $('#rs-video');
+      const v2 = $('#rs-video-cmp');
+      if (v1 && v2) {
+        if (v1.paused) { v1.play(); v2.play(); } else { v1.pause(); v2.pause(); }
+      }
+    });
+
+    // Canvas 圈画与回放引擎
+    const canvas = $('#rs-canvas');
+    const videoEl = $('#rs-video');
+    const imgEl = $('#rs-img');
+
+    const updateDraftMeta = () => {
+      const el = $('#rs-draft-meta');
+      if (!el) return;
+      const tcStr = isVideo && videoEl ? `⏱ 打点：${fmtTimecode(videoEl.currentTime)}` : '🖼 画面批注';
+      el.textContent = `${tcStr} · 圈画 ${draftStrokes.length} 笔`;
+    };
+
+    const syncCanvasSize = () => {
+      if (!canvas) return;
+      const target = videoEl || imgEl;
+      if (!target) return;
+      const rect = target.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        canvas.width = Math.round(rect.width);
+        canvas.height = Math.round(rect.height);
+        redrawCanvas();
+      }
+    };
+
+    const redrawCanvas = () => {
+      if (!canvas) return;
+      const ctx = canvas.getContext('2d');
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      const listToDraw = [
+        ...(Array.isArray(activeReplayStrokes) ? activeReplayStrokes : []),
+        ...draftStrokes
+      ];
+      for (const st of listToDraw) {
+        if (!st?.pts?.length) continue;
+        ctx.save();
+        ctx.strokeStyle = st.c || '#ef4444';
+        ctx.lineWidth = Math.max(2.5, (st.w || 0.005) * canvas.width);
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.beginPath();
+        st.pts.forEach((p, idx) => {
+          const x = p[0] * canvas.width;
+          const y = p[1] * canvas.height;
+          if (idx === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        });
+        ctx.stroke();
+        ctx.restore();
+      }
+    };
+
+    if (imgEl) imgEl.addEventListener('load', syncCanvasSize);
+    if (videoEl) {
+      videoEl.addEventListener('loadedmetadata', () => {
+        syncCanvasSize();
+        const tc = $('#rs-timecode');
+        if (tc) tc.textContent = `${fmtTimecode(0)} / ${fmtTimecode(videoEl.duration)}`;
+        // 渲染时间轴上的批注红/绿打点
+        const layer = $('#rs-marker-layer');
+        if (layer && videoEl.duration > 0) {
+          layer.innerHTML = fileAnns
+            .map((a, idx) => ({ a, idx }))
+            .filter(x => x.a.timecode !== null)
+            .map(({ a, idx }) => {
+              const pct = Math.min(100, Math.max(0, (a.timecode / videoEl.duration) * 100));
+              return `<div class="rs-marker-dot ${a.status === 'approve' ? 'is-ok' : ''}" style="left:${pct}%" title="${fmtTimecode(a.timecode)} · ${esc(a.text || '')}" data-marker-idx="${idx}"></div>`;
+            }).join('');
+          layer.querySelectorAll('[data-marker-idx]').forEach(dot => {
+            dot.addEventListener('click', () => jumpToAnnotation(Number(dot.dataset.markerIdx)));
+          });
+        }
+        if (typeof opts.jumpTimecode === 'number') {
+          videoEl.currentTime = Math.min(videoEl.duration || 999, Math.max(0, opts.jumpTimecode));
+        }
+      });
+      videoEl.addEventListener('timeupdate', () => {
+        const sc = $('#rs-scrubber');
+        const tc = $('#rs-timecode');
+        if (sc && videoEl.duration) sc.value = String(Math.round((videoEl.currentTime / videoEl.duration) * 1000));
+        if (tc) tc.textContent = `${fmtTimecode(videoEl.currentTime)} / ${fmtTimecode(videoEl.duration)}`;
+        updateDraftMeta();
+      });
+      videoEl.addEventListener('play', () => {
+        const b = $('#rs-play');
+        if (b) b.textContent = '⏸ 暂停';
+        activeReplayStrokes = null;
+        redrawCanvas();
+      });
+      videoEl.addEventListener('pause', () => {
+        const b = $('#rs-play');
+        if (b) b.textContent = '▶ 播放';
+        syncCanvasSize();
+      });
+    }
+
+    $('#rs-play')?.addEventListener('click', () => {
+      if (!videoEl) return;
+      if (videoEl.paused) videoEl.play(); else videoEl.pause();
+    });
+    $('#rs-step-back')?.addEventListener('click', () => {
+      if (!videoEl) return;
+      videoEl.pause();
+      videoEl.currentTime = Math.max(0, videoEl.currentTime - 1 / 24);
+    });
+    $('#rs-step-fwd')?.addEventListener('click', () => {
+      if (!videoEl) return;
+      videoEl.pause();
+      videoEl.currentTime = Math.min(videoEl.duration || 999, videoEl.currentTime + 1 / 24);
+    });
+    $('#rs-speed')?.addEventListener('change', (ev) => {
+      if (videoEl) videoEl.playbackRate = Number(ev.target.value) || 1;
+    });
+    $('#rs-scrubber')?.addEventListener('input', (ev) => {
+      if (!videoEl || !videoEl.duration) return;
+      videoEl.currentTime = (Number(ev.target.value) / 1000) * videoEl.duration;
+    });
+
+    // 画笔事件
+    let pointerDown = false;
+    let curStroke = null;
+    if (canvas) {
+      const getNormPt = (ev) => {
+        const rect = canvas.getBoundingClientRect();
+        return [
+          Math.round(((ev.clientX - rect.left) / Math.max(1, rect.width)) * 1000) / 1000,
+          Math.round(((ev.clientY - rect.top) / Math.max(1, rect.height)) * 1000) / 1000
+        ];
+      };
+      canvas.addEventListener('pointerdown', (ev) => {
+        if (!drawEnabled) return;
+        if (videoEl && !videoEl.paused) videoEl.pause();
+        syncCanvasSize();
+        pointerDown = true;
+        canvas.setPointerCapture(ev.pointerId);
+        curStroke = { c: drawColor, w: 0.005, pts: [getNormPt(ev)] };
+        draftStrokes.push(curStroke);
+        redrawCanvas();
+        updateDraftMeta();
+      });
+      canvas.addEventListener('pointermove', (ev) => {
+        if (!pointerDown || !curStroke) return;
+        const pt = getNormPt(ev);
+        const last = curStroke.pts[curStroke.pts.length - 1];
+        if (!last || Math.hypot(pt[0] - last[0], pt[1] - last[1]) > 0.006) {
+          curStroke.pts.push(pt);
+          redrawCanvas();
+        }
+      });
+      const endStroke = () => { pointerDown = false; curStroke = null; };
+      canvas.addEventListener('pointerup', endStroke);
+      canvas.addEventListener('pointercancel', endStroke);
+    }
+
+    $('#rs-draw-toggle')?.addEventListener('click', () => {
+      drawEnabled = !drawEnabled;
+      const b = $('#rs-draw-toggle');
+      if (b) {
+        b.classList.toggle('btn-primary', drawEnabled);
+        b.classList.toggle('btn-secondary', !drawEnabled);
+        b.textContent = drawEnabled ? '✏️ 画笔已开启（拖动圈画）' : '✏️ 开启画面圈画';
+      }
+      if (canvas) canvas.classList.toggle('drawing', drawEnabled);
+      syncCanvasSize();
+    });
+    backdrop.querySelectorAll('.rs-swatch').forEach(sw => {
+      sw.addEventListener('click', () => {
+        drawColor = sw.dataset.color;
+        backdrop.querySelectorAll('.rs-swatch').forEach(s => s.classList.toggle('active', s === sw));
+      });
+    });
+    $('#rs-draw-undo')?.addEventListener('click', () => {
+      draftStrokes.pop();
+      redrawCanvas();
+      updateDraftMeta();
+    });
+    $('#rs-draw-clear')?.addEventListener('click', () => {
+      draftStrokes = [];
+      activeReplayStrokes = null;
+      redrawCanvas();
+      updateDraftMeta();
+    });
+
+    const jumpToAnnotation = (idx) => {
+      const a = fileAnns[idx];
+      if (!a) return;
+      backdrop.querySelectorAll('.rs-ann-item').forEach(el => el.classList.toggle('active', Number(el.dataset.annIdx) === idx));
+      if (videoEl && a.timecode !== null) {
+        videoEl.pause();
+        videoEl.currentTime = a.timecode;
+      }
+      activeReplayStrokes = a.strokes || [];
+      syncCanvasSize();
+      redrawCanvas();
+    };
+
+    backdrop.querySelectorAll('.rs-ann-item').forEach(el => {
+      el.addEventListener('click', () => jumpToAnnotation(Number(el.dataset.annIdx)));
+    });
+
+    // 若从置顶打回卡片/邮箱直达某条圈画批注，自动高亮并回放圈画
+    if (opts.showReviewId) {
+      const targetIdx = fileAnns.findIndex(a => a.reviewId === opts.showReviewId);
+      if (targetIdx >= 0) setTimeout(() => jumpToAnnotation(targetIdx), 260);
+    }
+
+    // 提交单文件独立通过 / 打回（含时间码与圈画向量）
+    const submitFileDecision = async (action) => {
+      const note = $('#rs-comment-input')?.value.trim() || '';
+      if (action === 'reject' && !note && !draftStrokes.length) {
+        toast('打回前请至少写一句修改意见，或在画面上红笔圈出问题');
+        return;
+      }
+      const btnOk = $('#rs-btn-approve');
+      const btnRej = $('#rs-btn-reject');
+      if (btnOk) btnOk.disabled = true;
+      if (btnRej) btnRej.disabled = true;
+      try {
+        const tc = isVideo && videoEl ? Math.round(videoEl.currentTime * 100) / 100 : null;
+        const shortName = splitFilePath(currentFile.originalName, folder.name).base;
+        const upId = currentFile.uploaderId || currentFile.uploader?.id || '';
+        const upName = currentFile.uploader?.name || '未知上传人';
+        const header = `[🎬 审片室 · ${action === 'approve' ? '✅ 单件通过' : '🔴 单件打回'}] 文件：${shortName}（责任上传人：${upName}）${tc !== null ? ` · 时间码 ${fmtTimecode(tc)}` : ''}${draftStrokes.length ? ` · 含 ${draftStrokes.length} 笔画面圈画` : ''}`;
+        const humanText = note ? `${header}\n${note}` : header;
+        const encoded = encodeReviewAnnotation(humanText, {
+          fileId: currentFile.id,
+          fileName: currentFile.originalName,
+          targetUserIds: upId ? [upId] : [],
+          targetUserNames: upName ? [upName] : [],
+          status: action,
+          timecode: tc,
+          strokes: draftStrokes,
+          note: note || (action === 'approve' ? '审片室确认通过' : '请查看画面红笔圈画修改')
+        });
+        await rpc('th_review_folder', {
+          p_token: state.token,
+          p_folder_id: folder.id,
+          p_action: action,
+          p_comment: encoded
+        });
+        await loadAllData();
+        const refreshed = state.folders.find(f => f.id === folder.id);
+        if (refreshed && state.openFolderId === folder.id) renderFolderDrawer(refreshed);
+        toast(action === 'approve' ? `已标记「${shortName}」单件通过！` : `已打回「${shortName}」，圈画与时间码已发往成员打回邮箱！`);
+        closeStudio();
+        openReviewStudio(folder.id, currentFile.id, { jumpTimecode: tc ?? undefined });
+      } catch (e) {
+        toast('保存审片批注失败：' + e.message);
+        if (btnOk) btnOk.disabled = false;
+        if (btnRej) btnRej.disabled = false;
+      }
+    };
+
+    $('#rs-btn-reject')?.addEventListener('click', () => submitFileDecision('reject'));
+    $('#rs-btn-approve')?.addEventListener('click', () => submitFileDecision('approve'));
+  }
+
   function renderFolderDrawer(folder) {
     const isOwner = state.user.role === 'owner';
     const st = FOLDER_STATUS[folder.status] || FOLDER_STATUS.in_progress;
     const allFiles = folder.files || [];
     const reviews = folder.reviews || [];
+    const { statusByFile, annsByFile } = buildFileReviewIndex(folder);
 
     // 统计本项目的上传成员（用于专属署名筛选与分组）
     const uploaderMap = new Map();
@@ -1739,22 +2484,29 @@
       ? allFiles
       : allFiles.filter(f => (f.uploaderId || f.uploader?.id || 'unknown') === state.folderMemberFilter);
 
-    const renderFileRow = (file, showShortName = true) => {
+    const renderFileRow = (file, showShortName = true, stackMeta = null) => {
       const canDel = isOwner || file.uploaderId === state.user.id;
+      const reviewable = isMediaReviewable(file);
       const previewable = /^(image\/|video\/|audio\/|application\/pdf|text\/)/.test(file.mimeType || '');
       const sp = splitFilePath(file.originalName, folder.name);
       const displayTitle = showShortName ? sp.base : file.originalName;
       const uploaderObj = file.uploader || { name: '未知', avatarColor: '#64748b' };
+      const fStatus = statusByFile.get(file.id) || statusByFile.get(file.originalName);
+      const fAnns = annsByFile.get(file.id) || annsByFile.get(file.originalName) || [];
       return `
         <div class="file-row">
           <div class="file-info">
             <div class="file-name">
               <span class="pill pill-blue" style="margin-right:6px;">v${file.version}</span>
               ${esc(displayTitle)}
+              ${fStatus === 'approve' ? '<span class="pill pill-green" style="margin-left:6px;">✅ 单件通过</span>' : ''}
+              ${fStatus === 'reject' ? '<span class="pill pill-red" style="margin-left:6px;">🔴 需修改</span>' : ''}
+              ${fAnns.length ? `<span class="pill pill-purple" style="margin-left:4px;">✏️ ${fAnns.length}条批注</span>` : ''}
               <span class="uploader-sig-badge" title="上传人专属署名">
                 ${avatarHtml(uploaderObj, true)}
                 <span>${esc(uploaderObj.name || '未知')}</span>
               </span>
+              ${stackMeta && stackMeta.older.length ? `<button type="button" class="version-stack-toggle" data-toggle-stack="${esc(stackMeta.stackDomId)}">📚 共 ${stackMeta.all.length} 版 ▾</button>` : ''}
             </div>
             <div class="file-sub">
               ${!showShortName ? '' : `目录：${esc(sp.dir)} · `}上传于 ${fmtDate(file.uploadedAt)} · ${fmtSize(file.size)}
@@ -1762,12 +2514,31 @@
             </div>
           </div>
           <div class="file-actions">
-            ${previewable ? `<button class="btn btn-secondary btn-sm" data-preview-path="${esc(file.storagePath)}" data-orig="${esc(file.originalName)}">预览</button>` : ''}
+            ${reviewable ? `<button class="btn btn-primary btn-sm" data-open-studio="${esc(file.id)}">🎬 审片</button>` : (previewable ? `<button class="btn btn-secondary btn-sm" data-preview-path="${esc(file.storagePath)}" data-orig="${esc(file.originalName)}">预览</button>` : '')}
+            ${reviewable && stackMeta && stackMeta.older.length ? `<button class="btn btn-secondary btn-sm" data-open-compare="${esc(file.id)}">⚖️ 对比</button>` : ''}
             <button class="btn btn-secondary btn-sm" data-dl-path="${esc(file.storagePath)}" data-orig="${esc(file.originalName)}">下载</button>
             ${canDel ? `<button class="btn btn-danger btn-sm" data-del-file="${esc(file.id)}" data-del-path="${esc(file.storagePath)}">删</button>` : ''}
           </div>
         </div>
       `;
+    };
+
+    let stackSeq = 0;
+    const renderStackedList = (list, showShortName) => {
+      const stacks = stackFilesByVersion(list, folder.name);
+      return stacks.map(stItem => {
+        const stackDomId = `vstack_${++stackSeq}`;
+        const mainRow = renderFileRow(stItem.latest, showShortName, { ...stItem, stackDomId });
+        if (!stItem.older.length) return mainRow;
+        return `
+          <div class="version-stack-box">
+            ${mainRow}
+            <div class="version-stack-older hidden" id="${stackDomId}">
+              ${stItem.older.map(oldFile => renderFileRow(oldFile, showShortName, null)).join('')}
+            </div>
+          </div>
+        `;
+      }).join('');
     };
 
     const renderGroupedFiles = () => {
@@ -1790,13 +2561,13 @@
               <span class="pill pill-neutral">${g.list.length} 个文件 ▾</span>
             </summary>
             <div class="dir-group-body">
-              ${g.list.map(f => renderFileRow(f, false)).join('')}
+              ${renderStackedList(g.list, false)}
             </div>
           </details>
         `).join('');
       }
 
-      // 默认按项目专属子文件夹归类展示
+      // 默认按项目专属子文件夹归类展示 + 同名文件版本叠放
       const byDir = new Map();
       for (const f of visibleFiles) {
         const sp = splitFilePath(f.originalName, folder.name);
@@ -1815,7 +2586,7 @@
               </span>
             </summary>
             <div class="dir-group-body">
-              ${list.map(f => renderFileRow(f, true)).join('')}
+              ${renderStackedList(list, true)}
             </div>
           </details>
         `;
@@ -1823,9 +2594,11 @@
     };
 
     const renderOneReview = (r, isLatest) => {
-      const isAi = /^\[(?:🤖|🎨|🎬|📋|🧠)/.test(r.comment || '');
+      const { cleanText, ann } = parseReviewAnnotation(r.comment);
+      const isAi = /^\[(?:🤖|🎨|🎬\s*分镜|📋|🧠)/.test(cleanText);
       const cls = isAi ? 'review-ai' : (r.action === 'approve' ? 'review-approve' : 'review-reject');
       const canDelRev = isOwner || r.reviewer?.id === state.user.id || r.reviewerId === state.user.id;
+      const annFile = ann ? (allFiles.find(f => f.id === ann.fileId) || allFiles.find(f => f.originalName === ann.fileName)) : null;
       return `
         <div class="review-card ${cls}">
           <div class="review-card-top">
@@ -1836,13 +2609,14 @@
                 ${r.action === 'approve' ? '✓ 验收通过' : '↩ 打回修改'}
               </span>
               ${isLatest ? '<span class="pill pill-blue">置顶最新</span>' : ''}
+              ${annFile ? `<button type="button" class="btn btn-primary btn-sm" style="padding:2px 8px;font-size:11.5px;" data-jump-ann-file="${esc(annFile.id)}" data-jump-ann-rev="${esc(r.id)}" data-jump-ann-tc="${ann.timecode ?? ''}">🎬 查看画面圈画${ann.timecode !== null && ann.timecode !== undefined ? ` (${fmtTimecode(ann.timecode)})` : ''}</button>` : ''}
             </div>
             <div class="review-card-right">
               <span>${fmtDate(r.createdAt)}</span>
               ${canDelRev ? `<button type="button" class="btn-del-tiny" data-del-review="${esc(r.id)}">删除</button>` : ''}
             </div>
           </div>
-          <div class="review-card-body">${esc(r.comment || '无附加意见')}</div>
+          <div class="review-card-body">${esc(cleanText || '无附加意见')}</div>
         </div>
       `;
     };
@@ -1900,8 +2674,34 @@
         <div class="review-panel-modern">
           <div class="review-panel-head">
             <strong>👑 总负责人快速验收区</strong>
-            <span style="font-size:12px;color:var(--text-secondary);">置顶操作，无需翻到底部 · 支持 AI 自动审片或手动打回</span>
+            <span style="font-size:12px;color:var(--text-secondary);">置顶操作，无需翻到底部 · 点下方文件「🎬 审片」可红笔圈画与时间码打点</span>
           </div>
+          ${(() => {
+            const uploaderIds = new Set(uploaders.map(u => u.id));
+            const nonUploaders = (folder.assignees || []).filter(a => !uploaderIds.has(a.id));
+            if (!uploaders.length && !nonUploaders.length) return '';
+            return `
+              <div class="target-picker-row">
+                <span>🎯 定向打回/通知给：</span>
+                ${uploaders.map(u => `
+                  <label title="该成员实际上传了 ${u.count} 个文件">
+                    <input type="checkbox" name="review-target-user" value="${esc(u.id)}" data-uname="${esc(u.user.name || '成员')}" checked />
+                    ${avatarHtml(u.user, true)}
+                    <strong>${esc(u.user.name || '成员')}</strong>
+                    <span style="font-size:11px;color:var(--amber);">(实传 ${u.count} 件)</span>
+                  </label>
+                `).join('')}
+                ${nonUploaders.map(a => `
+                  <label style="opacity:0.65;" title="该成员尚未上传任何文件">
+                    <input type="checkbox" name="review-target-user" value="${esc(a.id)}" data-uname="${esc(a.name || '成员')}" ${uploaders.length ? '' : 'checked'} />
+                    ${avatarHtml(a, true)}
+                    <span>${esc(a.name || '成员')}</span>
+                    <span style="font-size:11px;color:var(--text-secondary);">(未传文件)</span>
+                  </label>
+                `).join('')}
+              </div>
+            `;
+          })()}
           <textarea id="review-comment" rows="2" placeholder="写下验收意见、下一步要求，或打回修改原因..."></textarea>
           <div class="review-action-bar">
             <button class="btn btn-ai btn-sm" id="btn-ai-review">🤖 一键 AI 自动验收</button>
@@ -1925,7 +2725,7 @@
       ${folder.canUpload ? `
         <div id="upload-dropzone" class="dropzone">
           <p style="font-weight:600;margin-bottom:6px;">上传到本项目专属文件夹（自动带你的专属署名：${esc(state.user.name)}）</p>
-          <p style="font-size:12px;color:var(--text-secondary);margin-bottom:10px;">直接点「📂 上传整个文件夹」可完整保留本地文件夹层级；传零散文件也可在下方填一个子文件夹名归类存放（单文件上限 50 MB）</p>
+          <p style="font-size:12px;color:var(--text-secondary);margin-bottom:10px;">直接点「📂 上传整个文件夹」可完整保留本地文件夹层级；同名新版本会自动叠放并支持左右对比（单文件上限 50 MB）</p>
           <div class="subfolder-picker-row">
             <input id="upload-subfolder" type="text" placeholder="📁 可选：归入子文件夹名（如 E01_初稿 / 角色三视图）" />
             <input id="upload-note" type="text" placeholder="📝 可选：提交说明（如 已按打回修改）" />
@@ -1980,6 +2780,28 @@
       btn.addEventListener('click', () => {
         const inp = $('#upload-subfolder');
         if (inp) inp.value = btn.dataset.pickSubdir;
+      });
+    });
+
+    $$('[data-toggle-stack]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const box = document.getElementById(btn.dataset.toggleStack);
+        if (box) box.classList.toggle('hidden');
+      });
+    });
+
+    $$('[data-open-studio]').forEach(btn => {
+      btn.addEventListener('click', () => openReviewStudio(folder.id, btn.dataset.openStudio));
+    });
+
+    $$('[data-open-compare]').forEach(btn => {
+      btn.addEventListener('click', () => openReviewStudio(folder.id, btn.dataset.openCompare, { compareMode: true }));
+    });
+
+    $$('[data-jump-ann-file]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const tc = btn.dataset.jumpAnnTc !== '' ? Number(btn.dataset.jumpAnnTc) : undefined;
+        openReviewStudio(folder.id, btn.dataset.jumpAnnFile, { jumpTimecode: tc, showReviewId: btn.dataset.jumpAnnRev });
       });
     });
 
@@ -2104,12 +2926,21 @@
       if (btnOk) btnOk.disabled = true;
       if (btnRej) btnRej.disabled = true;
       try {
-        const comment = $('#review-comment')?.value.trim() || '';
+        const rawComment = $('#review-comment')?.value.trim() || '';
+        const checkedTargets = $$('input[name="review-target-user"]:checked');
+        const targetIds = checkedTargets.map(el => el.value).filter(Boolean);
+        const targetNames = checkedTargets.map(el => el.dataset.uname).filter(Boolean);
+        const finalComment = targetIds.length
+          ? encodeReviewAnnotation(
+              `${action === 'reject' ? `[@${targetNames.join(' @')}] ` : ''}${rawComment || (action === 'approve' ? '验收通过' : '请按要求修改')}`,
+              { targetUserIds: targetIds, targetUserNames: targetNames, status: action }
+            )
+          : rawComment;
         await rpc('th_review_folder', {
           p_token: state.token,
           p_folder_id: folder.id,
           p_action: action,
-          p_comment: comment
+          p_comment: finalComment
         });
         await loadAllData();
         openFolderDetail(folder.id);
