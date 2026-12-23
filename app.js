@@ -83,6 +83,8 @@
     inboxMember: 'auto',
     folderViewMode: 'dir',
     folderMemberFilter: 'all',
+    folderPathMap: {},
+    folderVirtualDirs: {},
     openDocId: null,
     openIdeaId: null,
     openFolderId: null,
@@ -322,27 +324,19 @@
       state.inboxMember = isOwner ? 'all' : state.user.id;
     }
 
-    // 成员视角切换栏（负责人可按成员查谁手上有打回件；普通成员默认只看自己）
-    if (memberBar) {
-      const activeUsers = state.users.filter(u => u.active !== false);
-      memberBar.innerHTML = `
-        <button type="button" class="member-pill ${state.inboxMember === state.user.id ? 'active' : ''}" data-inbox-member="${esc(state.user.id)}">📬 我的邮箱</button>
-        ${isOwner ? `<button type="button" class="member-pill ${state.inboxMember === 'all' ? 'active' : ''}" data-inbox-member="all">🌐 全队总览</button>` : ''}
-        ${isOwner ? activeUsers.filter(u => u.id !== state.user.id).map(u => `
-          <button type="button" class="member-pill ${state.inboxMember === u.id ? 'active' : ''}" data-inbox-member="${esc(u.id)}">
-            ${avatarHtml(u, true)}<span>${esc(u.name)}</span>
-          </button>
-        `).join('') : ''}
-      `;
-      memberBar.querySelectorAll('[data-inbox-member]').forEach(btn => {
-        btn.addEventListener('click', () => {
-          state.inboxMember = btn.dataset.inboxMember;
-          renderInbox();
-        });
-      });
-    }
+    // 先收集当前筛选条件下的全部邮件，并按成员精准统计「打回件 / 总件数」
+    const allMails = [];
+    const memberStats = new Map();
+    const bumpStat = (uid, isReject) => {
+      if (!uid) return;
+      if (!memberStats.has(uid)) memberStats.set(uid, { total: 0, reject: 0 });
+      const s = memberStats.get(uid);
+      s.total++;
+      if (isReject) s.reject++;
+    };
+    let allTotal = 0;
+    let allReject = 0;
 
-    const mails = [];
     for (const f of state.folders) {
       const revs = f.reviews || [];
       if (!revs.length) continue;
@@ -353,11 +347,56 @@
 
       const { cleanText, ann } = parseReviewAnnotation(latest.comment);
       const attr = buildFolderAttribution(f, cleanText, ann);
+      allTotal++;
+      if (isReject) allReject++;
+      for (const uid of new Set(attr.routeUserIds || [])) {
+        bumpStat(uid, isReject);
+      }
 
-      if (state.inboxMember !== 'all' && !attr.routeUserIds.includes(state.inboxMember)) continue;
-
-      mails.push({ folder: f, review: latest, cleanText, ann, attr, isReject, totalReviews: revs.length });
+      allMails.push({ folder: f, review: latest, cleanText, ann, attr, isReject, totalReviews: revs.length });
     }
+
+    const renderCountBadge = (stat, isAllBtn = false) => {
+      const rej = stat?.reject || 0;
+      const tot = stat?.total || 0;
+      if (rej > 0) return `<span class="member-count-badge is-reject" title="${rej} 条待修改打回">${rej}</span>`;
+      if (tot > 0) return `<span class="member-count-badge ${isAllBtn ? 'is-total' : 'is-zero'}" title="共 ${tot} 条已通过通知">${tot}</span>`;
+      return `<span class="member-count-badge is-zero" title="暂无投递">0</span>`;
+    };
+
+    // 成员视角切换栏（每个名字旁边直接显示专属投递数字徽章，一眼看出打回件发给了谁）
+    if (memberBar) {
+      const activeUsers = state.users.filter(u => u.active !== false);
+      const myStat = memberStats.get(state.user.id);
+      memberBar.innerHTML = `
+        <button type="button" class="member-pill ${state.inboxMember === state.user.id ? 'active' : ''} ${myStat?.reject ? 'has-alert' : ''}" data-inbox-member="${esc(state.user.id)}">
+          <span>📬 我的邮箱</span>${renderCountBadge(myStat)}
+        </button>
+        ${isOwner ? `
+          <button type="button" class="member-pill ${state.inboxMember === 'all' ? 'active' : ''}" data-inbox-member="all">
+            <span>🌐 全队总览</span>${renderCountBadge({ total: allTotal, reject: allReject }, true)}
+          </button>
+        ` : ''}
+        ${isOwner ? activeUsers.filter(u => u.id !== state.user.id).map(u => {
+          const st = memberStats.get(u.id);
+          return `
+            <button type="button" class="member-pill ${state.inboxMember === u.id ? 'active' : ''} ${st?.reject ? 'has-alert' : ''}" data-inbox-member="${esc(u.id)}" title="${st?.total ? `已精准投递 ${st.total} 条（含 ${st.reject} 条打回）` : '暂无需要该成员处理的通知'}">
+              ${avatarHtml(u, true)}<span>${esc(u.name)}</span>${renderCountBadge(st)}
+            </button>
+          `;
+        }).join('') : ''}
+      `;
+      memberBar.querySelectorAll('[data-inbox-member]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          state.inboxMember = btn.dataset.inboxMember;
+          renderInbox();
+        });
+      });
+    }
+
+    const mails = state.inboxMember === 'all'
+      ? allMails.slice()
+      : allMails.filter(m => (m.attr.routeUserIds || []).includes(state.inboxMember));
 
     // 优先把「打回待修改」排最前面，其次按时间倒序
     mails.sort((a, b) => {
@@ -365,16 +404,38 @@
       return new Date(b.review.createdAt || 0) - new Date(a.review.createdAt || 0);
     });
 
+    const selectedUserObj = state.inboxMember === 'all'
+      ? null
+      : state.users.find(u => u.id === state.inboxMember);
+
+    const hintHtml = state.inboxMember === 'all'
+      ? `<div class="inbox-member-hint"><span>🌐 当前为<strong>全队总览</strong>（上方红点数字 = 每人专属邮箱里收到的待修改打回件）。点任意成员头像可切到 TA 的专属收件箱核验。</span><span>已开启精准定向投递</span></div>`
+      : `<div class="inbox-member-hint"><span>📨 当前正在查看 <strong>${esc(selectedUserObj?.name || '我的')}的专属邮箱</strong> · 仅展示<strong>实际上传/被定向打回给 TA</strong>的通知</span><span>共 ${mails.length} 条</span></div>`;
+
     if (!mails.length) {
-      listEl.innerHTML = `<div class="empty-state">📭 当前视角下没有需要处理的打回通知！（仅精准展示实际上传人或被定向打回的任务）</div>`;
+      const emptyMsg = state.inboxMember === 'all'
+        ? '📭 当前筛选下没有需要处理的通知！'
+        : `📭 <strong>${esc(selectedUserObj?.name || '你')}</strong> 的个人邮箱很干净！因为未上传问题文件或未被定向打回的任务，系统已自动跳过，不会一锅端塞到这里。`;
+      listEl.innerHTML = `${hintHtml}<div class="empty-state">${emptyMsg}</div>`;
       return;
     }
 
-    listEl.innerHTML = mails.map(m => {
+    const resolveUserById = (uid) => state.users.find(u => u.id === uid) || null;
+
+    listEl.innerHTML = hintHtml + mails.map(m => {
       const { cleanText, ann, attr } = m;
       const isAi = /^\[(?:🤖|🎨|🎬\s*分镜|📋|🧠)/.test(cleanText);
       const senderName = isAi ? 'AI 自动验收官' : (m.review.reviewer?.name || '管理员');
       const annFile = ann ? ((m.folder.files || []).find(f => f.id === ann.fileId) || (m.folder.files || []).find(f => f.originalName === ann.fileName)) : null;
+
+      const recipientUsers = Array.from(new Set(attr.routeUserIds || [])).map(uid => {
+        const fromAttr = attr.actualUploaders.find(x => x.id === uid)?.user;
+        const fromAssign = (m.folder.assignees || []).find(x => x.id === uid);
+        return fromAttr || fromAssign || resolveUserById(uid) || { id: uid, name: '成员', avatarColor: '#64748b' };
+      });
+      const routeSet = new Set(attr.routeUserIds || []);
+      const skippedUsers = (m.folder.assignees || []).filter(a => !routeSet.has(a.id));
+
       return `
         <article class="inbox-mail-card ${m.isReject ? 'is-reject' : 'is-approve'}">
           <div class="inbox-mail-top">
@@ -391,6 +452,21 @@
             </div>
           </div>
 
+          <div class="mail-recipient-strip ${m.isReject ? 'is-reject' : ''}">
+            <span class="mail-recipient-label">📨 已精准投递给：</span>
+            ${recipientUsers.length
+              ? recipientUsers.map(u => `
+                  <span class="mail-recipient-pill">
+                    ${avatarHtml(u, true)}
+                    <span>${esc(u.name || '未知')}</span>
+                  </span>
+                `).join('')
+              : '<span style="color:var(--text-secondary);">未指定责任人</span>'}
+            ${skippedUsers.length
+              ? `<span class="mail-skipped-note">已跳过未传文件队友：${esc(skippedUsers.map(a => a.name).join('、'))}</span>`
+              : ''}
+          </div>
+
           <div class="trace-box">
             <div class="trace-row">
               <strong>📤 实际上传提交人：</strong>
@@ -404,9 +480,6 @@
                     </span>
                   `).join('')
                 : '<span style="color:var(--text-secondary);">暂无文件上传记录</span>'}
-              ${attr.nonUploadAssignees.length
-                ? `<span style="color:var(--text-secondary);font-size:11.5px;margin-left:4px;">（未传文件的同组成员：${esc(attr.nonUploadAssignees.map(a => a.name).join('、'))}）</span>`
-                : ''}
             </div>
             ${attr.tracedFiles.length ? `
               <div class="trace-row">
@@ -2446,6 +2519,42 @@
     $('#rs-btn-approve')?.addEventListener('click', () => submitFileDecision('approve'));
   }
 
+  // 递归遍历拖入的文件夹，完整保留本地子文件夹层级（兼容多于 100 个文件的目录）
+  async function extractDroppedEntries(dataTransfer) {
+    const items = Array.from(dataTransfer?.items || []);
+    const entries = items
+      .map(it => (typeof it.webkitGetAsEntry === 'function' ? it.webkitGetAsEntry() : null))
+      .filter(Boolean);
+    if (!entries.length) {
+      return Array.from(dataTransfer?.files || []);
+    }
+    const collected = [];
+    const readEntry = async (entry, parentPath) => {
+      if (!entry) return;
+      if (entry.isFile) {
+        const file = await new Promise((resolve, reject) => entry.file(resolve, reject));
+        if (file && file.name && !file.name.startsWith('.DS_Store')) {
+          file._relPath = parentPath ? `${parentPath}/${file.name}` : file.name;
+          collected.push(file);
+        }
+      } else if (entry.isDirectory) {
+        const dirPath = parentPath ? `${parentPath}/${entry.name}` : entry.name;
+        const reader = entry.createReader();
+        while (true) {
+          const batch = await new Promise((resolve, reject) => reader.readEntries(resolve, reject));
+          if (!batch || !batch.length) break;
+          for (const child of batch) {
+            await readEntry(child, dirPath);
+          }
+        }
+      }
+    };
+    for (const entry of entries) {
+      await readEntry(entry, '');
+    }
+    return collected;
+  }
+
   function renderFolderDrawer(folder) {
     const isOwner = state.user.role === 'owner';
     const st = FOLDER_STATUS[folder.status] || FOLDER_STATUS.in_progress;
@@ -2471,14 +2580,17 @@
       state.folderMemberFilter = 'all';
     }
 
-    // 收集已存在的子文件夹路径（用于上传时快速点选）
-    const existingDirs = Array.from(new Set(
-      allFiles.map(f => {
+    // 收集已存在的子文件夹路径（合并云端文件目录 + 本地新建的空文件夹）
+    const virtualDirs = Array.isArray(state.folderVirtualDirs[folder.id]) ? state.folderVirtualDirs[folder.id] : [];
+    const existingDirs = Array.from(new Set([
+      ...allFiles.map(f => {
         const raw = String(f.originalName || '').replace(/\\/g, '/').replace(/^\/+/, '');
         const idx = raw.lastIndexOf('/');
         return idx > 0 ? raw.slice(0, idx) : '';
-      }).filter(Boolean)
-    ));
+      }).filter(Boolean),
+      ...virtualDirs.map(d => String(d || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')).filter(Boolean)
+    ]));
+    const currentPath = (state.folderPathMap[folder.id] || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
 
     const visibleFiles = state.folderMemberFilter === 'all'
       ? allFiles
@@ -2542,10 +2654,10 @@
     };
 
     const renderGroupedFiles = () => {
-      if (!visibleFiles.length) {
-        return `<div style="font-size:13px;color:var(--text-secondary);padding:12px 0;">${allFiles.length ? '该成员暂未上传文件，点「全部」可查看其他人的提交。' : '文件夹还是空的，等待负责人提交成果。'}</div>`;
-      }
       if (state.folderViewMode === 'member') {
+        if (!visibleFiles.length) {
+          return `<div style="font-size:13px;color:var(--text-secondary);padding:12px 0;">${allFiles.length ? '该成员暂未上传文件，点「全部」可查看其他人的提交。' : '文件夹还是空的，等待负责人提交成果。'}</div>`;
+        }
         const byMember = new Map();
         for (const f of visibleFiles) {
           const uid = f.uploaderId || f.uploader?.id || 'unknown';
@@ -2555,7 +2667,7 @@
           byMember.get(uid).list.push(f);
         }
         return Array.from(byMember.values()).map(g => `
-          <details class="dir-group" open>
+          <details class="dir-group">
             <summary>
               <span class="meta-group">${avatarHtml(g.user, true)} <span>${esc(g.user.name || '未知')} 的专属提交</span></span>
               <span class="pill pill-neutral">${g.list.length} 个文件 ▾</span>
@@ -2567,30 +2679,97 @@
         `).join('');
       }
 
-      // 默认按项目专属子文件夹归类展示 + 同名文件版本叠放
-      const byDir = new Map();
-      for (const f of visibleFiles) {
-        const sp = splitFilePath(f.originalName, folder.name);
-        if (!byDir.has(sp.dir)) byDir.set(sp.dir, []);
-        byDir.get(sp.dir).push(f);
+      // 真正的文件夹层级浏览器（默认折叠为文件夹卡片，点击逐层进入，带面包屑返回）
+      const segs = currentPath ? currentPath.split('/').filter(Boolean) : [];
+      const prefix = currentPath ? currentPath + '/' : '';
+      const subFolderMap = new Map(); // childName -> { fullPath, files: [], isEmptyVirtual }
+      const directFiles = [];
+
+      const ensureSub = (name, fullPath) => {
+        if (!subFolderMap.has(name)) subFolderMap.set(name, { name, fullPath, files: [] });
+        return subFolderMap.get(name);
+      };
+
+      // 先登记当前层级下已存在的空/新建子文件夹
+      for (const vd of existingDirs) {
+        const cleanVd = String(vd || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+        if (!cleanVd) continue;
+        if (prefix && !cleanVd.startsWith(prefix)) continue;
+        const rest = prefix ? cleanVd.slice(prefix.length) : cleanVd;
+        if (!rest) continue;
+        const childName = rest.split('/')[0];
+        if (childName) ensureSub(childName, prefix ? `${prefix}${childName}` : childName);
       }
-      return Array.from(byDir.entries()).map(([dirName, list]) => {
-        const contributors = Array.from(new Set(list.map(x => x.uploader?.name).filter(Boolean)));
-        return `
-          <details class="dir-group" open>
-            <summary>
-              <span>📂 ${esc(dirName)}</span>
-              <span class="meta-group">
-                ${contributors.length ? `<span style="font-size:12px;font-weight:400;color:var(--text-secondary);">署名：${esc(contributors.join('、'))}</span>` : ''}
-                <span class="pill pill-neutral">${list.length} 个文件 ▾</span>
-              </span>
-            </summary>
-            <div class="dir-group-body">
-              ${renderStackedList(list, true)}
-            </div>
-          </details>
-        `;
-      }).join('');
+
+      // 按相对路径分发文件：直接文件 or 子文件夹
+      for (const f of visibleFiles) {
+        const raw = String(f.originalName || '').replace(/\\/g, '/').replace(/^\/+/, '');
+        if (prefix && !raw.startsWith(prefix)) continue;
+        const rest = prefix ? raw.slice(prefix.length) : raw;
+        if (!rest) continue;
+        const slashIdx = rest.indexOf('/');
+        if (slashIdx > 0) {
+          const childName = rest.slice(0, slashIdx);
+          ensureSub(childName, prefix ? `${prefix}${childName}` : childName).files.push(f);
+        } else {
+          directFiles.push(f);
+        }
+      }
+
+      // 面包屑栏 + 新建子文件夹按钮
+      const crumbBarHtml = `
+        <div class="fs-explorer-bar">
+          <div class="fs-breadcrumb">
+            <button type="button" class="fs-crumb-btn ${!segs.length ? 'active' : ''}" data-fs-crumb="">
+              <span>📁 全部文件夹</span>
+            </button>
+            ${segs.map((seg, idx) => {
+              const p = segs.slice(0, idx + 1).join('/');
+              const isLast = idx === segs.length - 1;
+              return `<span class="fs-crumb-sep">/</span><button type="button" class="fs-crumb-btn ${isLast ? 'active' : ''}" data-fs-crumb="${esc(p)}"><span>${esc(seg)}</span></button>`;
+            }).join('')}
+          </div>
+          ${folder.canUpload ? `<button type="button" class="fs-newdir-btn" id="btn-fs-newdir">+ 新建文件夹</button>` : ''}
+        </div>
+      `;
+
+      const subFolders = Array.from(subFolderMap.values()).sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
+
+      const folderGridHtml = subFolders.length ? `
+        <div class="fs-section-label">📁 子文件夹（共 ${subFolders.length} 个 · 点击进入）</div>
+        <div class="fs-folder-grid">
+          ${subFolders.map(sf => {
+            const contribs = Array.from(new Set(sf.files.map(x => x.uploader?.name).filter(Boolean)));
+            const hasRej = sf.files.some(x => (statusByFile.get(x.id) || statusByFile.get(x.originalName)) === 'reject');
+            return `
+              <button type="button" class="fs-folder-card" data-fs-enter="${esc(sf.fullPath)}" title="点击打开文件夹：${esc(sf.fullPath)}">
+                <div class="fs-folder-card-top">
+                  <span class="fs-folder-card-icon">📁</span>
+                  <span class="fs-folder-card-count" ${hasRej ? 'style="background:rgba(239,68,68,0.22);color:#fecaca;"' : ''}>${hasRej ? '🔴 ' : ''}${sf.files.length} 个文件</span>
+                </div>
+                <div class="fs-folder-card-name">${esc(sf.name)}</div>
+                <div class="fs-folder-card-meta">
+                  <span>${contribs.length ? esc(contribs.join('、')) : '空文件夹 · 可直接上传'}</span>
+                  <span>→</span>
+                </div>
+              </button>
+            `;
+          }).join('')}
+        </div>
+      ` : '';
+
+      const directFilesHtml = directFiles.length ? `
+        <div class="fs-section-label">📄 当前目录文件（${directFiles.length}）</div>
+        <div class="dir-group-body" style="padding:0;background:transparent;border:none;display:flex;flex-direction:column;gap:8px;">
+          ${renderStackedList(directFiles, true)}
+        </div>
+      ` : '';
+
+      const emptyHtml = (!subFolders.length && !directFiles.length)
+        ? `<div class="empty-state" style="padding:20px;font-size:13px;">${allFiles.length ? (currentPath ? '这个文件夹目前是空的，可以直接拖入整个文件夹或点上方按钮上传到此处。' : '当前筛选下没有匹配内容。') : '项目文件库还是空的，点上方「📂 上传整个文件夹」或「+ 新建文件夹」开始整理吧。'}</div>`
+        : '';
+
+      return `${crumbBarHtml}${folderGridHtml}${directFilesHtml}${emptyHtml}`;
     };
 
     const renderOneReview = (r, isLatest) => {
@@ -2725,9 +2904,10 @@
       ${folder.canUpload ? `
         <div id="upload-dropzone" class="dropzone">
           <p style="font-weight:600;margin-bottom:6px;">上传到本项目专属文件夹（自动带你的专属署名：${esc(state.user.name)}）</p>
-          <p style="font-size:12px;color:var(--text-secondary);margin-bottom:10px;">直接点「📂 上传整个文件夹」可完整保留本地文件夹层级；同名新版本会自动叠放并支持左右对比（单文件上限 50 MB）</p>
+          <p style="font-size:12px;color:var(--text-secondary);margin-bottom:8px;">支持直接拖入整个文件夹，或点「📂 上传整个文件夹」完整保留目录层级；同名新版本自动叠放对比（单文件上限 50 MB）</p>
+          <div class="fs-current-target">📍 当前上传将存入：<strong>${esc(currentPath || '项目根目录（可直接建文件夹或拖入文件夹）')}</strong></div>
           <div class="subfolder-picker-row">
-            <input id="upload-subfolder" type="text" placeholder="📁 可选：归入子文件夹名（如 E01_初稿 / 角色三视图）" />
+            <input id="upload-subfolder" type="text" value="${esc(currentPath)}" placeholder="📁 可选：归入子文件夹名（如 E01_初稿 / 角色三视图）" />
             <input id="upload-note" type="text" placeholder="📝 可选：提交说明（如 已按打回修改）" />
           </div>
           ${existingDirs.length ? `
@@ -2753,7 +2933,7 @@
         <div class="file-toolbar">
           <h3 style="font-size:15px;margin:0;">📂 项目专属文件库 (${allFiles.length})</h3>
           <div class="segmented" id="folder-view-mode">
-            <button type="button" class="seg-btn ${state.folderViewMode === 'dir' ? 'active' : ''}" data-vmode="dir">📂 按文件夹归类</button>
+            <button type="button" class="seg-btn ${state.folderViewMode === 'dir' ? 'active' : ''}" data-vmode="dir">📂 按文件夹浏览</button>
             <button type="button" class="seg-btn ${state.folderViewMode === 'member' ? 'active' : ''}" data-vmode="member">👤 按成员署名分组</button>
           </div>
         </div>
@@ -2775,6 +2955,33 @@
         </div>
       </div>
     `;
+
+    $$('[data-fs-enter]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        state.folderPathMap[folder.id] = btn.dataset.fsEnter;
+        renderFolderDrawer(folder);
+      });
+    });
+
+    $$('[data-fs-crumb]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        state.folderPathMap[folder.id] = btn.dataset.fsCrumb;
+        renderFolderDrawer(folder);
+      });
+    });
+
+    $('#btn-fs-newdir')?.addEventListener('click', () => {
+      const name = (window.prompt(currentPath ? `在「${currentPath}」下新建子文件夹名称：` : '新建子文件夹名称（如 01_角色设定 / E01_初稿）：', '') || '').trim().replace(/[\\/:*?"<>|]+/g, '_').replace(/^\.+|\.+$/g, '');
+      if (!name) return;
+      const newFull = currentPath ? `${currentPath}/${name}` : name;
+      if (!Array.isArray(state.folderVirtualDirs[folder.id])) state.folderVirtualDirs[folder.id] = [];
+      if (!state.folderVirtualDirs[folder.id].includes(newFull)) {
+        state.folderVirtualDirs[folder.id].push(newFull);
+      }
+      state.folderPathMap[folder.id] = newFull;
+      toast(`已创建文件夹「${newFull}」，现在直接拖入或上传文件就会存到里面！`);
+      renderFolderDrawer(folder);
+    });
 
     $$('[data-pick-subdir]').forEach(btn => {
       btn.addEventListener('click', () => {
@@ -2841,7 +3048,7 @@
           const ext = dotIdx >= 0 ? fileObj.name.slice(dotIdx).replace(/[^a-zA-Z0-9.]/g, '').slice(0, 12) : '';
           const rand = Math.random().toString(36).slice(2, 10);
           const storagePath = `${folder.id}/${Date.now()}_${rand}${ext}`;
-          const relName = (fileObj.webkitRelativePath || fileObj.name).replace(/\\/g, '/').replace(/^\/+/, '');
+          const relName = String(fileObj._relPath || fileObj.webkitRelativePath || fileObj.name).replace(/\\/g, '/').replace(/^\/+/, '');
           const displayName = subDirRaw
             ? (relName.startsWith(subDirRaw + '/') ? relName : `${subDirRaw}/${relName}`)
             : relName;
@@ -2869,7 +3076,7 @@
             p_folder_id: folder.id,
             p_file_count: files.length
           }).catch(() => {});
-          toast(`已成功上传 ${files.length} 个文件至项目专属文件夹！`);
+          toast(`已成功上传 ${files.length} 个文件${subDirRaw ? `至「${subDirRaw}」` : '至项目专属文件夹'}！`);
         }
       } catch (e) {
         toast(e.message);
@@ -2887,10 +3094,19 @@
     if (dz) {
       dz.addEventListener('dragover', (e) => { e.preventDefault(); dz.classList.add('dragover'); });
       dz.addEventListener('dragleave', () => dz.classList.remove('dragover'));
-      dz.addEventListener('drop', (e) => {
+      dz.addEventListener('drop', async (e) => {
         e.preventDefault();
         dz.classList.remove('dragover');
-        if (e.dataTransfer.files?.length) doUploadBatch(e.dataTransfer.files);
+        try {
+          const dropped = await extractDroppedEntries(e.dataTransfer);
+          if (dropped.length) {
+            doUploadBatch(dropped);
+          } else if (e.dataTransfer.files?.length) {
+            doUploadBatch(e.dataTransfer.files);
+          }
+        } catch (err) {
+          if (e.dataTransfer.files?.length) doUploadBatch(e.dataTransfer.files);
+        }
       });
     }
 
