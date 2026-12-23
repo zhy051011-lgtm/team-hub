@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>TeamHub · 团队云端思想与协作台</title>
-  <link rel="stylesheet" href="./styles.css?v=20261222e" />
+  <link rel="stylesheet" href="./styles.css?v=20261223a" />
 </head>
 <body>
   <div id="login-view" class="login-shell">
@@ -66,6 +66,11 @@
           <span class="nav-icon">📁</span>
           <span>干活空间</span>
           <span id="nav-folder-badge" class="badge-pill subtle hidden">0</span>
+        </button>
+        <button class="nav-item" data-tab="inbox">
+          <span class="nav-icon">📬</span>
+          <span>打回邮箱</span>
+          <span id="nav-inbox-badge" class="badge-pill hidden">0</span>
         </button>
         <button class="nav-item" data-tab="team">
           <span class="nav-icon">👥</span>
@@ -144,6 +149,26 @@
         <div id="folders-list" class="folder-grid"></div>
       </section>
 
+      <section id="tab-inbox" class="tab-panel hidden">
+        <header class="page-header">
+          <div>
+            <h2>📬 个人打回与验收邮箱</h2>
+            <p class="subtitle">统一查看属于你的打回修改通知与 AI 审片结果，再也不用一个个文件夹翻找</p>
+          </div>
+        </header>
+
+        <div class="filter-bar">
+          <div class="segmented" id="inbox-filters">
+            <button class="seg-btn active" data-filter="all">全部通知</button>
+            <button class="seg-btn" data-filter="reject">🔴 待修改（打回）</button>
+            <button class="seg-btn" data-filter="approve">✅ 已通过放行</button>
+          </div>
+          <div id="inbox-member-bar" class="meta-group"></div>
+        </div>
+
+        <div id="inbox-list" class="inbox-list"></div>
+      </section>
+
       <section id="tab-team" class="tab-panel hidden">
         <header class="page-header">
           <div>
@@ -182,6 +207,6 @@
   <div id="toast-container" class="toast-container"></div>
 
   <script src="./config.js"></script>
-  <script src="./app.js?v=20261222e"></script>
+  <script src="./app.js?v=20261223a"></script>
 </body>
 </html>
